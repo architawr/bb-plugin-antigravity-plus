@@ -13,7 +13,7 @@ import { swarmHostContract } from "./swarm-contract.ts";
 import { readAntigravityProviderUsage } from "./usage.ts";
 import { AGY_LOGIN_COMMAND, MINIMUM_SUPPORTED_AGY_VERSION, planAntigravityInstallationRun, readAntigravityHealth, readAntigravityInstallationStatus } from "./maintenance.ts";
 import { resolveAntigravityCommand, resolveAntigravityLaunchSpec } from "./cli.ts";
-import { AGY_ACP_PROXY_FLAG, runAgyAcpProxy } from "./acp-proxy.ts";
+import { AGY_ACP_PROXY_FLAG, createSessionInstructionsCoordinator, runAgyAcpProxy } from "./acp-proxy.ts";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -24,9 +24,14 @@ let rawStdoutWrite: typeof process.stdout.write | null = null;
 let trackerInstance: ReturnType<typeof createBackgroundTaskTracker> | null = null;
 let autoCompactionInstance: ReturnType<typeof createAutoCompactionTracker> | null = null;
 let profileBindings: ReturnType<typeof createProfileBindings> | undefined;
+let sessionInstructions: ReturnType<typeof createSessionInstructionsCoordinator> | undefined;
 
 function getProfileBindings() {
   return profileBindings ??= createProfileBindings();
+}
+
+function getSessionInstructions() {
+  return sessionInstructions ??= createSessionInstructionsCoordinator();
 }
 
 function getAutoCompactionTracker() {
@@ -449,6 +454,7 @@ function disposeTracker() {
   trackerInstance?.dispose();
   autoCompactionInstance?.dispose();
   profileBindings = undefined;
+  sessionInstructions = undefined;
   openAssistantStreams.clear();
   nativeAutoOffered.clear();
   nativeAutoWarned.clear();
@@ -483,6 +489,7 @@ export const experimental_providerBridge = {
       write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32000, message } })}\n`);
       return;
     }
+    getSessionInstructions().handleInboundRequest(parsed, proxyStateDir);
     resolveAntigravityLaunchSpec(parsed, { hostFile, stateDir: proxyStateDir });
     if (parsed !== null) line = JSON.stringify(parsed);
     const withDefaults = applyAntigravityDefaults(line, parsed);

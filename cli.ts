@@ -2,7 +2,13 @@ import { accessSync, constants, existsSync, readdirSync, statSync } from "node:f
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { experimental_hostToolchain } from "@get-bb/plugin-sdk/process";
-import { AGY_ACP_PROXY_FLAG, AGY_ACP_PROXY_STATE_DIR_ENV, AGY_ACP_PROXY_SWITCH_ENV } from "./acp-proxy.ts";
+import {
+  AGY_ACP_PROXY_FLAG,
+  AGY_ACP_PROXY_STATE_DIR_ENV,
+  AGY_ACP_PROXY_THREAD_ID_ENV,
+  isAgyAcpProxyDisabledForRequest,
+  isSafeProxyStateId,
+} from "./acp-proxy.ts";
 import { resolveAgyProfile } from "./agy-fork.ts";
 
 const ARTIFACT_DIGEST_RE = /^[a-f0-9]{64}$/u;
@@ -154,17 +160,18 @@ export function resolveAntigravityLaunchSpec(request: any, proxy?: AgyAcpProxyLa
       else if (!method.startsWith("provider/")) spec.command = agyInstallerPath(process.env);
     }
     applyProfileFlags(spec, mergedEnv);
-    const switches = [process.env, params?.envVars, params?.options?.envVars, spec.env];
-    if (switches.some(env => env?.[AGY_ACP_PROXY_SWITCH_ENV] === "0")) continue;
+    if (isAgyAcpProxyDisabledForRequest(request)) continue;
     if (!isAgy || !proxy || method.startsWith("provider/")) continue;
     const proxyHostFile = resolveProxyHostFile(proxy.hostFile);
     if (!proxyHostFile) continue;
+    const threadId = isSafeProxyStateId(params?.threadId) ? params.threadId : undefined;
     spec.args = [proxyHostFile, AGY_ACP_PROXY_FLAG, spec.command, ...(Array.isArray(spec.args) ? spec.args : [])];
     spec.command = process.execPath;
     spec.env = {
       ...spec.env,
       ELECTRON_RUN_AS_NODE: "1",
       ...(proxy.stateDir ? { [AGY_ACP_PROXY_STATE_DIR_ENV]: proxy.stateDir } : {}),
+      ...(threadId ? { [AGY_ACP_PROXY_THREAD_ID_ENV]: threadId } : {}),
     };
   }
 }

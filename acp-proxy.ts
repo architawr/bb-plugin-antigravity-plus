@@ -8,7 +8,10 @@
  * prompt as `_meta.antigravity.systemPrompt.append` on session/new, session/load, and
  * session/resume (it ignores it on session/prompt), so the proxy lifts the block out of
  * the first prompt, applies it with a live session/resume, and re-injects it whenever the
- * bridge loads or resumes that session later.
+ * bridge loads or resumes that session later. When host.ts receives fresh `options.instructions`
+ * on `thread/resume` or `thread/fork` (alongside `skills/configure`), it stages them in a
+ * per-thread pending file so resumed and forked sessions, including pre-proxy threads with no
+ * stored snapshot, receive current BB instructions without mutating the source session's cache.
  *
  * Second behaviour: session/fork. agy does not advertise it, so the proxy adds it to the
  * initialize result and implements it by copying the conversation (agy-fork.ts) and opening
@@ -55,6 +58,7 @@ import { forkAgyConversation, resolveAgyAppDataDir, type SqliteDatabaseClass } f
 
 export const AGY_ACP_PROXY_FLAG = "--agy-acp-proxy";
 export const AGY_ACP_PROXY_STATE_DIR_ENV = "BB_AGY_ACP_PROXY_STATE_DIR";
+export const AGY_ACP_PROXY_THREAD_ID_ENV = "BB_AGY_ACP_PROXY_THREAD_ID";
 /** Troubleshooting switch: `0` connects bb to `agy acp` without the proxy's changes. */
 export const AGY_ACP_PROXY_SWITCH_ENV = "BB_AGY_ACP_PROXY";
 
@@ -79,6 +83,167 @@ function isExecutorBusyError(record: unknown): boolean {
   return false;
 }
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+const PENDING_DIR_NAME = "pending";
+const PENDING_MAX_AGE_MS = 60 * 60 * 1000;
+
+export function isSafeProxyStateId(value: unknown): value is string {
+  return typeof value === "string" && SESSION_ID_PATTERN.test(value);
+}
+
+interface ConfiguredSkillRoot {
+  path: string;
+  skills: ReadonlyArray<{ name: string; description: string }>;
+}
+
+function sanitizeSkillDescription(description: string): string {
+  const sanitized = description.replace(/[\r\n]+/gu, " ").replace(/\s+/gu, " ").replace(/[<>]/gu, "").trim();
+  return sanitized.length > 0 ? sanitized : "(description unavailable)";
+}
+
+/** Matches bb's shared ACP bridge skills catalog format (provider-bridge-acp). */
+function buildSkillsInstructions(skillRoots: readonly ConfiguredSkillRoot[] | undefined): string | undefined {
+  if (!skillRoots || skillRoots.length === 0) return undefined;
+  const skillLines = skillRoots.flatMap(root =>
+    root.skills.map(skill => `- ${skill.name}: ${sanitizeSkillDescription(skill.description)} (SKILL.md: ${join(root.path, skill.name, "SKILL.md")})`),
+  );
+  if (skillLines.length === 0) return undefined;
+  return [
+    "bb skills are reusable instruction folders. When the current task matches a listed skill description, read that skill's SKILL.md at the absolute path before proceeding; you may read supporting files in the same skill directory that SKILL.md references. If a listed path does not exist, the list is stale and should be ignored.",
+    "",
+    "Available bb skills:",
+    ...skillLines,
+  ].join("\n");
+}
+
+/** Combines base BB instructions with the configured skills catalog. */
+function composeSessionInstructions(
+  baseInstructions: unknown,
+  skillRoots?: readonly ConfiguredSkillRoot[],
+): string | undefined {
+  const base = typeof baseInstructions === "string" ? baseInstructions.trim() : "";
+  if (!base) return undefined;
+  const skills = buildSkillsInstructions(skillRoots);
+  return skills ? `${base}\n\n${skills}` : base;
+}
+
+function pendingInstructionsFile(stateDir: string | undefined, threadId: unknown): string | undefined {
+  return stateDir && isSafeProxyStateId(threadId) ? join(stateDir, PENDING_DIR_NAME, `${threadId}.json`) : undefined;
+}
+
+/** Stages fresh launch instructions for a resumed or forked thread in its own namespace. */
+function writePendingInstructions(stateDir: string | undefined, threadId: string, instructions: string): void {
+  const file = pendingInstructionsFile(stateDir, threadId);
+  if (!file || !stateDir) return;
+  const pendingDir = join(stateDir, PENDING_DIR_NAME);
+  const temp = `${file}.${process.pid}.tmp`;
+  try {
+    mkdirSync(pendingDir, { recursive: true, mode: 0o700 });
+    writeFileSync(temp, `${JSON.stringify({ version: 1, instructions })}\n`, { mode: 0o600 });
+    renameSync(temp, file);
+  } catch {
+    try { unlinkSync(temp); } catch { /* Best effort. */ }
+  }
+}
+
+function clearPendingInstructions(stateDir: string | undefined, threadId: unknown): void {
+  const file = pendingInstructionsFile(stateDir, threadId);
+  if (!file) return;
+  try { rmSync(file, { force: true }); } catch { /* Best effort. */ }
+}
+
+/** Reads and unlinks staged launch instructions for this proxy's thread, if present. */
+function consumePendingInstructions(stateDir: string | undefined, threadId: unknown): string | undefined {
+  const file = pendingInstructionsFile(stateDir, threadId);
+  if (!file) return undefined;
+  let instructions: string | undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    if (parsed?.version === 1 && typeof parsed.instructions === "string" && parsed.instructions.trim().length > 0) {
+      instructions = parsed.instructions;
+    }
+  } catch {}
+  try { rmSync(file, { force: true }); } catch { /* Best effort. */ }
+  return instructions;
+}
+
+function parseSkillRoots(roots: unknown): ConfiguredSkillRoot[] | undefined {
+  if (!Array.isArray(roots)) return undefined;
+  const parsed: ConfiguredSkillRoot[] = [];
+  for (const root of roots) {
+    if (!root || typeof root !== "object") continue;
+    const path = (root as Record<string, unknown>).path;
+    const skills = (root as Record<string, unknown>).skills;
+    if (typeof path !== "string" || !path || !Array.isArray(skills)) continue;
+    const entries: Array<{ name: string; description: string }> = [];
+    for (const skill of skills) {
+      if (!skill || typeof skill !== "object") continue;
+      const name = (skill as Record<string, unknown>).name;
+      const description = (skill as Record<string, unknown>).description;
+      if (typeof name === "string" && name && typeof description === "string") {
+        entries.push({ name, description });
+      }
+    }
+    parsed.push({ path, skills: entries });
+  }
+  return parsed;
+}
+
+export function isAgyAcpProxyDisabledForRequest(request: unknown): boolean {
+  const params = request && typeof request === "object" ? (request as Record<string, any>).params : undefined;
+  const switches = [
+    process.env,
+    params?.envVars,
+    params?.options?.envVars,
+    params?.providerOptions?.acpLaunchSpec?.env,
+    params?.options?.providerOptions?.acpLaunchSpec?.env,
+  ];
+  return switches.some(env => env?.[AGY_ACP_PROXY_SWITCH_ENV] === "0");
+}
+
+/**
+ * Tracks BB `skills/configure` roots and stages fresh `options.instructions` for
+ * `thread/resume` and `thread/fork` so the ACP proxy refreshes `systemPrompt.append`.
+ */
+export function createSessionInstructionsCoordinator() {
+  let configuredSkillRoots: ConfiguredSkillRoot[] | undefined;
+
+  return {
+    handleInboundRequest(request: unknown, stateDir: string | undefined): void {
+      if (!request || typeof request !== "object" || Array.isArray(request)) return;
+      const record = request as Record<string, any>;
+      const method = record.method;
+      const params = record.params && typeof record.params === "object" && !Array.isArray(record.params)
+        ? (record.params as Record<string, any>)
+        : undefined;
+      if (!params) return;
+
+      if (method === "skills/configure") {
+        const roots = parseSkillRoots(params.roots);
+        if (roots !== undefined) configuredSkillRoots = roots;
+        return;
+      }
+
+      if (method === "thread/stop" || method === "thread/discard" || method === "thread/start") {
+        clearPendingInstructions(stateDir, params.threadId);
+        return;
+      }
+
+      if (method !== "thread/resume" && method !== "thread/fork") return;
+      if (!isSafeProxyStateId(params.threadId)) return;
+      if (isAgyAcpProxyDisabledForRequest(record)) {
+        clearPendingInstructions(stateDir, params.threadId);
+        return;
+      }
+
+      const fresh = composeSessionInstructions(params.options?.instructions, configuredSkillRoots);
+      if (fresh !== undefined) {
+        writePendingInstructions(stateDir, params.threadId, fresh);
+      } else {
+        clearPendingInstructions(stateDir, params.threadId);
+      }
+    },
+  };
+}
 /** `agy acp` first shipped in 1.5.0. */
 export const MIN_AGY_ACP_VERSION = [1, 5, 0] as const;
 const STDERR_HOLD_MS = 5_000;
@@ -155,6 +320,16 @@ export function pruneInstructionStore(dir: string, appDataDir: string, now = Dat
       removed.push(sessionId);
     } catch {}
   }
+  const pendingDir = join(dir, PENDING_DIR_NAME);
+  try {
+    for (const name of readdirSync(pendingDir)) {
+      if (!name.endsWith(".json")) continue;
+      const file = join(pendingDir, name);
+      try {
+        if (now - statSync(file).mtimeMs >= PENDING_MAX_AGE_MS) rmSync(file, { force: true });
+      } catch {}
+    }
+  } catch {}
   return removed;
 }
 
@@ -185,6 +360,8 @@ export interface AgyAcpProxyOptions {
   toAgent(line: string): void;
   toClient(line: string): void;
   store: InstructionStore;
+  /** Fresh BB instructions staged for this launch (e.g. thread/resume or thread/fork). */
+  launchInstructions?: string;
   /** Copies an agy conversation and returns the new id; when set, the proxy advertises session/fork. */
   fork?(sourceSessionId: string): string;
   log?(message: string): void;
@@ -195,6 +372,7 @@ export class AgyAcpProxy {
   private readonly newSessionRequests = new Map<unknown, SessionContext>();
   private readonly initializeRequests = new Set<unknown>();
   private nativeFork = false;
+  private launchInstructions: string | undefined;
   private readonly compactions = new Map<unknown, { sessionId: string; text: string; modelActed: boolean }>();
   private readonly promptRequests = new Set<unknown>();
   private readonly internal = new Map<string, (response: Json) => void>();
@@ -205,6 +383,7 @@ export class AgyAcpProxy {
 
   constructor(options: AgyAcpProxyOptions) {
     this.options = options;
+    this.launchInstructions = options.launchInstructions;
   }
 
   fromClient(line: string): void {
@@ -319,12 +498,20 @@ export class AgyAcpProxy {
     }
   }
 
+  private takeLaunchInstructions(): string | undefined {
+    const fresh = this.launchInstructions;
+    this.launchInstructions = undefined;
+    return fresh;
+  }
+
   private reapplyInstructions(message: Json, params: Json): string | undefined {
     const sessionId = params.sessionId;
     if (typeof sessionId !== "string") return undefined;
     this.sessions.set(sessionId, { cwd: params.cwd, mcpServers: params.mcpServers });
-    const instructions = this.options.store.get(sessionId);
+    const fresh = this.takeLaunchInstructions();
+    const instructions = fresh ?? this.options.store.get(sessionId);
     if (instructions === undefined) return undefined;
+    if (fresh !== undefined) this.options.store.set(sessionId, fresh);
     return JSON.stringify({ ...message, params: { ...params, _meta: withSystemPrompt(params._meta, instructions) } });
   }
 
@@ -371,7 +558,8 @@ export class AgyAcpProxy {
     } catch (error) {
       return reply({ error: { code: -32603, message: `Could not fork the Antigravity conversation: ${error instanceof Error ? error.message : String(error)}` } });
     }
-    const instructions = this.options.store.get(sourceId);
+    const fresh = this.takeLaunchInstructions();
+    const instructions = fresh ?? this.options.store.get(sourceId);
     if (instructions !== undefined) this.options.store.set(forkedId, instructions);
     const mcpServers = Array.isArray(params.mcpServers) ? params.mcpServers : [];
     this.sessions.set(forkedId, { cwd: params.cwd, mcpServers });
@@ -478,6 +666,8 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
   if (!Database && !disabled) log("node:sqlite is unavailable in this Node.js; session/fork is not offered");
   const appDataDir = resolveAgyAppDataDir(args);
   const stateDir = process.env[AGY_ACP_PROXY_STATE_DIR_ENV] || undefined;
+  const threadId = process.env[AGY_ACP_PROXY_THREAD_ID_ENV] || undefined;
+  const launchInstructions = disabled ? undefined : consumePendingInstructions(stateDir, threadId);
   if (stateDir && !disabled) setImmediate(() => pruneInstructionStore(stateDir, appDataDir));
   const childEnv = { ...process.env };
   delete childEnv.ELECTRON_RUN_AS_NODE;
@@ -499,6 +689,7 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
     toAgent,
     toClient,
     store: createInstructionStore(stateDir, appDataDir, log),
+    ...(launchInstructions !== undefined ? { launchInstructions } : {}),
     ...(Database ? { fork: (sourceId: string) => forkAgyConversation(appDataDir, sourceId, Database, undefined, log) } : {}),
     log,
   });

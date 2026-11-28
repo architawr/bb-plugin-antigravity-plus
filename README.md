@@ -85,7 +85,7 @@ Requires BB `0.50+`, Node.js `22+`, and Antigravity CLI `1.5.0+` (`1.5.4+` for A
 
 ### Reload-safe instructions and built-in quota tracking
 
-- **Instructions that survive reloads.** Extracts BB's `<system_instructions>` block into Antigravity's native system prompt channel (`_meta.antigravity.systemPrompt.append`), stores it per session, and reapplies it on every load and resume.
+- **Instructions that survive reloads and stay current.** Moves BB's `<system_instructions>` block into Antigravity's native system prompt channel (`_meta.antigravity.systemPrompt.append`) and refreshes current BB instructions and skills on every `thread/resume` and `thread/fork` (including older pre-proxy threads).
 - **Built-in 5-hour and 7-day quota tracking.** Reports `Gemini` and `Claude/GPT` usage windows and reset times directly in BB's Usage dashboard through `provider/usage` and `provider-usage.v1`.
 
 ### Live `/swarm` board inside BB
@@ -220,7 +220,7 @@ CI runs the tests with an isolated home and checks that they never create `.bb` 
 
 ## Credits and license
 
-Licensed under the [MIT License](LICENSE). Independent of Google and BB.
+Licensed under the [MIT License](LICENSE). Independent of Google and BB. See [CONTRIBUTING.md](CONTRIBUTING.md) before opening issues or pull requests.
 
 Community fork of [ols-md/bb-plugin-antigravity](https://github.com/ols-md/bb-plugin-antigravity) by `dionis-d`, incorporating upstream community contributions from:
 

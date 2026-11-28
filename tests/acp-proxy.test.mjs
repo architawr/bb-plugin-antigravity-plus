@@ -9,9 +9,11 @@ import { createInterface } from 'node:readline';
 import {
   AGY_ACP_PROXY_FLAG,
   AGY_ACP_PROXY_STATE_DIR_ENV,
+  AGY_ACP_PROXY_THREAD_ID_ENV,
   AgyAcpProxy,
   advertiseFork,
   createInstructionStore,
+  createSessionInstructionsCoordinator,
   describeOutdatedAgy,
   extractSystemInstructions,
   isAgyVersionTooOld,
@@ -19,6 +21,7 @@ import {
   withSystemPrompt,
 } from '../acp-proxy.ts';
 import { resolveAntigravityLaunchSpec } from '../cli.ts';
+import { sessionParams, setupFakeAgy, withHost } from './host-bridge-fixture.mjs';
 
 const BLOCK = '<system_instructions>\nUse bb rules.\n</system_instructions>';
 const line = message => JSON.stringify({ jsonrpc: '2.0', ...message });
@@ -435,4 +438,166 @@ test('preserves text and object details on retryable busy errors', () => {
     h.proxy.fromAgent(line({ id: 1, error: { code: -32603, message, data } }));
     assert.deepEqual(h.toClient.at(-1).error.data, expected);
   }
+});
+
+test('launchInstructions overrides stale cache once on resume and avoids mutating fork source', () => {
+  const store = createInstructionStore(undefined);
+  store.set('s1', 'Stale v1');
+  const toAgent = [];
+  const toClient = [];
+  const proxy = new AgyAcpProxy({
+    toAgent: l => toAgent.push(JSON.parse(l)),
+    toClient: l => toClient.push(JSON.parse(l)),
+    store,
+    launchInstructions: 'Fresh v2',
+    fork: () => 'fork-1',
+  });
+  proxy.fromClient(line({ id: 1, method: 'session/resume', params: { sessionId: 's1', cwd: '/work', mcpServers: [] } }));
+  assert.deepEqual(toAgent[0].params._meta, { antigravity: { systemPrompt: { append: 'Fresh v2' } } });
+  assert.equal(store.get('s1'), 'Fresh v2');
+
+  // Launch instructions are consumed once; a later cold fork uses its own launchInstructions without mutating source.
+  const coldStore = createInstructionStore(undefined);
+  coldStore.set('src', 'Source v1');
+  const coldToAgent = [];
+  const coldProxy = new AgyAcpProxy({
+    toAgent: l => coldToAgent.push(JSON.parse(l)),
+    toClient: () => {},
+    store: coldStore,
+    launchInstructions: 'Forked v2',
+    fork: () => 'copy-2',
+  });
+  coldProxy.fromClient(line({ id: 2, method: 'session/fork', params: { sessionId: 'src', cwd: '/work', mcpServers: [] } }));
+  assert.deepEqual(coldToAgent[0].params._meta, { antigravity: { systemPrompt: { append: 'Forked v2' } } });
+  assert.equal(coldStore.get('src'), 'Source v1', 'source session cache is untouched');
+  assert.equal(coldStore.get('copy-2'), 'Forked v2');
+});
+
+test('propagates deterministic thread id env identically on thread/resume and turn/start', () => {
+  const proxy = { hostFile: '/plugin/host.mjs', stateDir: '/data/acp-proxy/instructions' };
+  const makeSpec = () => ({ displayName: 'Antigravity CLI', command: 'agy', args: ['acp'], env: {} });
+  const resume = { method: 'thread/resume', params: { threadId: 'thr_abc123', options: { providerOptions: { acpLaunchSpec: makeSpec() } } } };
+  const turn = { method: 'turn/start', params: { threadId: 'thr_abc123', options: { providerOptions: { acpLaunchSpec: makeSpec() } } } };
+  resolveAntigravityLaunchSpec(resume, proxy);
+  resolveAntigravityLaunchSpec(turn, proxy);
+  assert.equal(resume.params.options.providerOptions.acpLaunchSpec.env[AGY_ACP_PROXY_THREAD_ID_ENV], 'thr_abc123');
+  assert.deepEqual(
+    turn.params.options.providerOptions.acpLaunchSpec.env,
+    resume.params.options.providerOptions.acpLaunchSpec.env,
+  );
+});
+
+test('prunes orphaned pending instruction files older than one hour and skips staging when proxy is disabled', async () => {
+  const { pruneInstructionStore } = await import('../acp-proxy.ts');
+  const { utimesSync } = await import('node:fs');
+  const root = mkdtempSync(join(tmpdir(), 'agy-proxy-pending-prune-'));
+  const store = join(root, 'store');
+  const coordinator = createSessionInstructionsCoordinator();
+  try {
+    coordinator.handleInboundRequest({ method: 'thread/resume', params: { threadId: 'stale-thread', options: { instructions: 'old' } } }, store);
+    coordinator.handleInboundRequest({ method: 'thread/resume', params: { threadId: 'fresh-thread', options: { instructions: 'new' } } }, store);
+    coordinator.handleInboundRequest({
+      method: 'thread/resume',
+      params: { threadId: 'disabled-thread', options: { envVars: { BB_AGY_ACP_PROXY: '0' }, instructions: 'ignored' } },
+    }, store);
+    const twoHoursAgo = Date.now() / 1000 - 2 * 3600;
+    utimesSync(join(store, 'pending', 'stale-thread.json'), twoHoursAgo, twoHoursAgo);
+    pruneInstructionStore(store, join(root, 'profile'));
+    assert.deepEqual(readdirSync(join(store, 'pending')), ['fresh-thread.json']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('real host bridge matches SDK thread/start instructions byte-for-byte on thread/resume without respawning on turn/start', { skip: process.platform === 'win32' }, async t => {
+  const agent = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
+  const { root, env, launches } = setupFakeAgy(t, agent);
+  const dataDir = join(root, 'bridge-data');
+  const recordFile = join(root, 'record.jsonl');
+  const readRecorded = () => readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+  const resumeReq = (threadId, providerThreadId, instructions) => {
+    const base = sessionParams(root, threadId);
+    return {
+      ...base,
+      providerThreadId,
+      options: {
+        ...base.options,
+        envVars: { BB_THREAD_ID: threadId },
+        ...(instructions !== undefined ? { instructions } : {}),
+      },
+    };
+  };
+
+  await withHost({ ...env, BB_TEST_DATA_DIR: dataDir, RECORD_FILE: recordFile }, async ({ call, waitFor }) => {
+    assert.ok((await call('skills/configure', {
+      roots: [{ id: 'bb', path: '/bb/skills', skills: [{ name: 'router', description: 'Pick <playbook>\nfast.' }] }],
+    })).result);
+
+    // 0. Fitness parity check: capture exact systemPrompt.append generated by the real SDK on thread/start.
+    const startBase = sessionParams(root, 'thr_parity');
+    const started = await call('thread/start', {
+      ...startBase,
+      options: { ...startBase.options, envVars: { BB_THREAD_ID: 'thr_parity' }, instructions: 'Router note v1.' },
+    });
+    const paritySessionId = started.result?.providerThreadId;
+    assert.ok(paritySessionId);
+    const startTurn = await call('turn/start', {
+      ...startBase,
+      providerThreadId: paritySessionId,
+      clientRequestId: 'creq_23456789ac',
+      input: [{ type: 'text', text: 'first turn' }],
+      options: { ...startBase.options, envVars: { BB_THREAD_ID: 'thr_parity' } },
+    });
+    assert.ok(startTurn.result, JSON.stringify(startTurn));
+    await waitFor(m => m.method === 'thread/delta' && m.params?.threadId === 'thr_parity' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+    const sdkStartResume = readRecorded().find(m => m.method === 'session/resume' && m.params?.sessionId === paritySessionId);
+    const sdkStartPrompt = sdkStartResume?.params?._meta?.antigravity?.systemPrompt?.append;
+    assert.ok(sdkStartPrompt, 'SDK thread/start must produce a lifted systemPrompt.append');
+    await call('thread/stop', { threadId: 'thr_parity', intent: 'release' });
+
+    // 1. Pre-proxy session (no prior JSON file) receives the exact same instructions + skills as real SDK thread/start.
+    const launchesBeforeResume = launches().length;
+    const resumed1 = await call('thread/resume', resumeReq('thr_legacy_1', 'legacy-session-1', 'Router note v1.'));
+    assert.equal(resumed1.result?.providerThreadId, 'legacy-session-1');
+    const loads1 = readRecorded().filter(m => (m.method === 'session/load' || m.method === 'session/resume') && m.params?.sessionId === 'legacy-session-1');
+    assert.equal(loads1.length, 1);
+    assert.strictEqual(
+      loads1[0].params._meta?.antigravity?.systemPrompt?.append,
+      sdkStartPrompt,
+      'thread/resume instructions must match SDK thread/start output byte-for-byte',
+    );
+
+    // Pending file was consumed and per-session store was seeded.
+    assert.deepEqual(readdirSync(join(dataDir, 'acp-proxy', 'instructions', 'pending')), []);
+    assert.ok(readdirSync(join(dataDir, 'acp-proxy', 'instructions')).includes('legacy-session-1.json'));
+
+    // 2. Follow-up turn/start with identical envVars must NOT trigger a bridge respawn.
+    const baseTurn = sessionParams(root, 'thr_legacy_1');
+    const turn = await call('turn/start', {
+      ...baseTurn,
+      providerThreadId: 'legacy-session-1',
+      clientRequestId: 'creq_23456789ab',
+      input: [{ type: 'text', text: 'hello' }],
+      options: { ...baseTurn.options, envVars: { BB_THREAD_ID: 'thr_legacy_1' } },
+    });
+    assert.ok(turn.result, JSON.stringify(turn));
+    await waitFor(m => m.method === 'thread/delta' && m.params?.threadId === 'thr_legacy_1' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+    assert.equal(launches().length, launchesBeforeResume + 1, 'turn/start must reuse the resumed proxy process');
+
+    // 3. Re-resuming with updated instructions refreshes systemPrompt.append to v2.
+    await call('thread/stop', { threadId: 'thr_legacy_1', intent: 'release' });
+    const resumed2 = await call('thread/resume', resumeReq('thr_legacy_1', 'legacy-session-1', 'Router note v2.'));
+    assert.equal(resumed2.result?.providerThreadId, 'legacy-session-1');
+    const loads2 = readRecorded().filter(m => (m.method === 'session/load' || m.method === 'session/resume') && m.params?.sessionId === 'legacy-session-1');
+    assert.equal(loads2.length, 2);
+    assert.match(loads2[1].params._meta?.antigravity?.systemPrompt?.append ?? '', /Router note v2\./);
+
+    // 4. Re-resuming without options.instructions falls back to the persisted v2 instructions.
+    await call('thread/stop', { threadId: 'thr_legacy_1', intent: 'release' });
+    const resumed3 = await call('thread/resume', resumeReq('thr_legacy_1', 'legacy-session-1', undefined));
+    assert.equal(resumed3.result?.providerThreadId, 'legacy-session-1');
+    const loads3 = readRecorded().filter(m => (m.method === 'session/load' || m.method === 'session/resume') && m.params?.sessionId === 'legacy-session-1');
+    assert.equal(loads3.length, 3);
+    assert.match(loads3[2].params._meta?.antigravity?.systemPrompt?.append ?? '', /Router note v2\./);
+  });
 });

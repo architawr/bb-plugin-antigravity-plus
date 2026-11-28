@@ -54,9 +54,13 @@ Start a multi-agent swarm with `/swarm`. Antigravity supports pinning different 
 
 ## Capabilities, env passthrough, and limits
 
-- **Native system prompts.** BB thread and skill instructions move into `_meta.antigravity.systemPrompt.append` and re-apply on session load and resume.
+- **Native system prompts.** BB thread and skill instructions move into `_meta.antigravity.systemPrompt.append` and refresh from current BB instructions and skills on every `thread/resume` and `thread/fork` (including older pre-proxy threads).
 - **Tip forking (`fork: "tip"`).** Forks at the latest message through the ACP proxy, or natively if a future `agy` release advertises `sessionCapabilities.fork`. Mid-thread rewind is unsupported.
 - **Manual and automatic compaction.** Runs native `/compact` (`agy 1.5.14+`) with failure detection if the CLI sends `/compact` to the model, and surfaces automatic Antigravity compactions as native **Compacted context** items in BB's thread timeline.
 - **Environment passthrough.** `BB_ANTIGRAVITY_GEMINI_DIR` and `BB_ANTIGRAVITY_APP_DATA_DIR` forward as `--gemini-dir` and `--app-data-dir`. `AGY_CLI_AUTO_COMPACT_OVERRIDE` (`agy 1.5.15+`, e.g. `80%` or `700K`) sets the auto-compaction threshold via `bb machine env`. Set `BB_AGY_ACP_PROXY=0` to bypass the local ACP proxy for troubleshooting.
 - **Native skills.** Workspace `.agents/skills` (ancestors) and `.agent/skills`; user `~/.gemini/antigravity-cli/skills`, `~/.gemini/skills`, `~/.gemini/config/skills`, and `~/.agents/skills`. CLI-internal builtin skills stay internal to `agy`.
 - **Usage limits.** Exposed via `provider/usage` and `provider-usage.v1` (`bb settings usage --refresh --json`).
+
+## Reporting bugs and contributing
+
+If you hit a reproducible `antigravity-plus` bug, ask the user for confirmation before filing an issue at `https://github.com/tymshe/bb-plugin-antigravity-plus/issues` or opening a pull request. Strip private logs, tokens, account emails, and local paths before sharing, and follow `CONTRIBUTING.md` in the repository for any code changes.

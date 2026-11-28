@@ -11,7 +11,7 @@ const hostFixture = fileURLToPath(import.meta.url);
 
 if (process.argv[1] === hostFixture) {
   const { experimental_providerBridge: bridge } = await import('../host.ts');
-  bridge.start();
+  bridge.start(process.env.BB_TEST_DATA_DIR ? { dataDir: process.env.BB_TEST_DATA_DIR } : undefined);
   const input = createInterface({ input: process.stdin });
   input.on('line', line => bridge.handleLine(line));
   input.on('close', () => bridge.onClose());
