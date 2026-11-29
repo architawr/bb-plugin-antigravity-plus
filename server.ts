@@ -1,4 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { registerAntigravityAuthReload } from "./auth-reload.ts";
 import { ANTIGRAVITY_ACP_DIALECT_ID } from "./dialect.ts";
 import { emptySwarmBoardSnapshot, swarmHostContract, swarmRpcContract } from "./swarm-contract.ts";
 import { registerAntigravityUsageSource } from "./usage.ts";
@@ -21,7 +22,11 @@ interface CachedThreadTarget {
 }
 
 export default async function antigravity(bb: BbPluginApi) {
-  registerAntigravityUsageSource(bb);
+  const usageSource = registerAntigravityUsageSource(bb);
+  registerAntigravityAuthReload(bb, {
+    providerId: PROVIDER_ID,
+    onReload: usageSource.clearCache,
+  });
 
   if (bb.hosts?.experimental_client && bb.rpc?.register) {
     const hostClient = bb.hosts.experimental_client({ contract: swarmHostContract });

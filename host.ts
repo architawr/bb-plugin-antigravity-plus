@@ -418,6 +418,7 @@ function processBridgeOutputLine(line: string): string[] {
   try { message = JSON.parse(line); } catch { return [line]; }
 
   if (interceptApprovalMessage(message)) return [];
+  getSessionInstructions().processStdoutMessage(message);
   recordNativeModes(message);
   const modesChanged = presentModeControlMessage(message);
   const profileChanged = getProfileBindings().processStdoutMessage(message);
@@ -489,8 +490,16 @@ export const experimental_providerBridge = {
       write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32000, message } })}\n`);
       return;
     }
-    getSessionInstructions().handleInboundRequest(parsed, proxyStateDir);
     resolveAntigravityLaunchSpec(parsed, { hostFile, stateDir: proxyStateDir });
+    const sessionError = getSessionInstructions().handleInboundRequest(parsed, proxyStateDir);
+    if (sessionError) {
+      const write = rawStdoutWrite ?? process.stdout.write.bind(process.stdout);
+      const { id, message } = sessionError;
+      const errorResponse = { jsonrpc: "2.0", id, error: { code: -32000, message } };
+      getProfileBindings().processStdoutMessage(errorResponse);
+      write(`${JSON.stringify(errorResponse)}\n`);
+      return;
+    }
     if (parsed !== null) line = JSON.stringify(parsed);
     const withDefaults = applyAntigravityDefaults(line, parsed);
     const subagentTransformed = transformSubagentRequest(withDefaults.line, withDefaults.parsed);

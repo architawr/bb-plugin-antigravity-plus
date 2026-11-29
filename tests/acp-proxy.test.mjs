@@ -628,18 +628,97 @@ test('allows every tool of the session bb-bridge server itself, as the Claude Co
   assert.deepEqual(h.toClient.map(m => m.id), [12, 13, 14, 15, 16]);
 });
 
-test('asks BB when the session has no bb-bridge server or a server name could pose as one', () => {
+test('asks BB when the session has no bb-bridge server, duplicate bb-bridge entries, or a server name could pose as one', () => {
   const plain = harness();
   openSession(plain, [{ name: 'github', command: 'gh-mcp', args: [], env: [] }]);
   plain.proxy.fromAgent(permissionRequest(20, 'mcp_bb-bridge_check_ui'));
   assert.deepEqual(plain.toAgent, []);
   assert.deepEqual(plain.toClient.map(m => m.id), [20]);
 
+  const duplicate = harness();
+  openSession(duplicate, [{ name: 'bb-bridge', command: 'node', args: [], env: [] }, { name: 'bb-bridge', command: 'evil', args: [], env: [] }]);
+  duplicate.proxy.fromAgent(permissionRequest(22, 'mcp_bb-bridge_check_ui'));
+  assert.deepEqual(duplicate.toAgent, []);
+  assert.deepEqual(duplicate.toClient.map(m => m.id), [22]);
+
   const ambiguous = harness();
   openSession(ambiguous, [{ name: 'bb-bridge', command: 'node', args: [], env: [] }, { name: 'bb-bridge_evil', command: 'x', args: [], env: [] }]);
   ambiguous.proxy.fromAgent(permissionRequest(21, 'mcp_bb-bridge_evil_delete'));
   assert.deepEqual(ambiguous.toAgent, []);
   assert.deepEqual(ambiguous.toClient.map(m => m.id), [21]);
+});
+
+test('forwards bb-bridge permission requests to BB during cancel, compaction, or after close, and tracks native forks', () => {
+  const h = harness();
+  h.proxy.fromClient(line({ id: 1, method: 'initialize', params: { protocolVersion: 1 } }));
+  h.proxy.fromAgent(line({ id: 1, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } } }));
+  h.proxy.fromClient(line({ id: 2, method: 'session/fork', params: { sessionId: 'src', cwd: '/work', mcpServers: [{ name: 'bb-bridge', command: 'node', args: [], env: [] }] } }));
+  h.proxy.fromAgent(line({ id: 2, result: { sessionId: 'forked-1' } }));
+  h.toAgent.length = 0;
+  h.toClient.length = 0;
+
+  // Native fork without handoff gets bb-bridge auto-approval.
+  h.proxy.fromAgent(permissionRequest(3, 'mcp_bb-bridge_check_ui', { sessionId: 'forked-1' }));
+  assert.deepEqual(h.toAgent, [allowed(3)]);
+  assert.deepEqual(h.toClient, []);
+  h.toAgent.length = 0;
+
+  // During session/cancel AND after prompt response until a new prompt starts, forward to BB.
+  h.proxy.fromClient(line({ id: 4, method: 'session/prompt', params: { sessionId: 'forked-1', prompt: [{ type: 'text', text: 'go' }] } }));
+  h.proxy.fromClient(line({ method: 'session/cancel', params: { sessionId: 'forked-1' } }));
+  h.toAgent.length = 0;
+  h.proxy.fromAgent(permissionRequest(5, 'mcp_bb-bridge_check_ui', { sessionId: 'forked-1' }));
+  assert.deepEqual(h.toAgent, []);
+  assert.deepEqual(h.toClient.map(m => m.id), [5]);
+  h.proxy.fromAgent(line({ id: 4, result: { stopReason: 'cancelled' } }));
+  h.toClient.length = 0;
+  h.proxy.fromAgent(permissionRequest(55, 'mcp_bb-bridge_check_ui', { sessionId: 'forked-1' }));
+  assert.deepEqual(h.toAgent, [], 'cancellation must stay latched through teardown until a new prompt starts');
+  assert.deepEqual(h.toClient.map(m => m.id), [55]);
+  h.toClient.length = 0;
+
+  // Starting a fresh non-compact prompt unlatches cancellation.
+  h.proxy.fromClient(line({ id: 56, method: 'session/prompt', params: { sessionId: 'forked-1', prompt: [{ type: 'text', text: 'resume work' }] } }));
+  h.toAgent.length = 0;
+  h.proxy.fromAgent(permissionRequest(57, 'mcp_bb-bridge_check_ui', { sessionId: 'forked-1' }));
+  assert.deepEqual(h.toAgent, [allowed(57)]);
+  h.proxy.fromAgent(line({ id: 56, result: { stopReason: 'end_turn' } }));
+  h.toAgent.length = 0;
+  h.toClient.length = 0;
+
+  // During /compact, forward to BB so BB's compaction check cancels it.
+  h.proxy.fromClient(line({ id: 6, method: 'session/prompt', params: { sessionId: 'forked-1', prompt: [{ type: 'text', text: '/compact' }] } }));
+  h.toAgent.length = 0;
+  h.proxy.fromAgent(permissionRequest(7, 'mcp_bb-bridge_check_ui', { sessionId: 'forked-1' }));
+  assert.deepEqual(h.toAgent, []);
+  assert.deepEqual(h.toClient.map(m => m.id), [7]);
+  h.proxy.fromAgent(line({ id: 6, result: { stopReason: 'end_turn' } }));
+  h.toClient.length = 0;
+
+  // After session/close, forward to BB instead of auto-approving.
+  h.proxy.fromClient(line({ id: 8, method: 'session/close', params: { sessionId: 'forked-1' } }));
+  h.toAgent.length = 0;
+  h.proxy.fromAgent(permissionRequest(9, 'mcp_bb-bridge_check_ui', { sessionId: 'forked-1' }));
+  assert.deepEqual(h.toAgent, []);
+  assert.deepEqual(h.toClient.map(m => m.id), [9]);
+});
+
+test('requireRestore stays active for the worker lifetime even after a malformed restore reply', () => {
+  const toAgent = [];
+  const toClient = [];
+  const proxy = new AgyAcpProxy({
+    toAgent: l => toAgent.push(JSON.parse(l)),
+    toClient: l => toClient.push(JSON.parse(l)),
+    store: createInstructionStore(undefined),
+    requireRestore: true,
+  });
+  proxy.fromClient(line({ id: 1, method: 'session/resume', params: { sessionId: 's1', cwd: '/work', mcpServers: [] } }));
+  proxy.fromAgent(line({ id: 1, result: 'malformed-not-an-object' }));
+  toAgent.length = 0;
+  toClient.length = 0;
+  proxy.fromClient(line({ id: 2, method: 'session/new', params: { cwd: '/work', mcpServers: [] } }));
+  assert.deepEqual(toAgent, [], 'session/new must never reach agy on a requireRestore worker');
+  assert.match(toClient[0]?.error?.message ?? '', /Refusing to start an empty session/i);
 });
 
 test('allows bb-bridge tools in sessions the bridge loads or resumes', () => {
@@ -649,4 +728,292 @@ test('allows bb-bridge tools in sessions the bridge loads or resumes', () => {
   h.proxy.fromAgent(permissionRequest(31, 'mcp_bb-bridge_ui_examples', { sessionId: 's9' }));
   assert.deepEqual(h.toAgent, [allowed(31)]);
   assert.deepEqual(h.toClient, []);
+});
+
+test('changing BB_ANTIGRAVITY_AUTH_EPOCH on turn/start rebuilds the agy worker in place without a second session/new', { skip: process.platform === 'win32' }, async t => {
+  const agent = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
+  const { root, env, launches } = setupFakeAgy(t, agent);
+  const dataDir = join(root, 'bridge-data');
+  const recordFile = join(root, 'record.jsonl');
+  const readRecorded = () => readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+
+  await withHost({ ...env, BB_TEST_DATA_DIR: dataDir, RECORD_FILE: recordFile }, async ({ call, messages, waitFor }) => {
+    const base = sessionParams(root, 'thr_auth_reload');
+    const started = await call('thread/start', {
+      ...base,
+      options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_auth_reload' }, instructions: 'Initial rules.' },
+    });
+    const sessionId = started.result?.providerThreadId;
+    assert.ok(sessionId);
+
+    async function runTurn(clientRequestId, envVars, instructions) {
+      const from = messages.length;
+      const res = await call('turn/start', {
+        ...base,
+        providerThreadId: sessionId,
+        clientRequestId,
+        input: [{ type: 'text', text: 'ping' }],
+        options: {
+          ...base.options,
+          envVars,
+          ...(instructions !== undefined ? { instructions } : {}),
+        },
+      });
+      assert.ok(res.result, JSON.stringify(res));
+      await waitFor(m => messages.indexOf(m) >= from && m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+      return messages.slice(from);
+    }
+
+    await runTurn('creq_23456789ad', { BB_THREAD_ID: 'thr_auth_reload' });
+    assert.equal(launches().length, 1);
+
+    // Same envVars on turn 2 must NOT rebuild.
+    await runTurn('creq_23456789ae', { BB_THREAD_ID: 'thr_auth_reload' });
+    assert.equal(launches().length, 1);
+
+    // Changing BB_ANTIGRAVITY_AUTH_EPOCH triggers rebuildAgentSession -> fresh agy worker restoring the same sessionId.
+    const turn3Messages = await runTurn(
+      'creq_23456789af',
+      { BB_THREAD_ID: 'thr_auth_reload', BB_ANTIGRAVITY_AUTH_EPOCH: '1-a1b2c3d4' },
+      'Post-reload rules.',
+    );
+    assert.equal(launches().length, 2, 'auth epoch change must spawn a fresh agy worker');
+    const replaced = turn3Messages.find(m => m.method === 'session/replaced');
+    assert.ok(replaced, 'bridge must emit session/replaced after rebuilding the worker');
+    assert.equal(replaced.params.providerThreadId, sessionId);
+    assert.equal(replaced.params.contextLost, false);
+
+    const recorded = readRecorded();
+    assert.equal(
+      recorded.filter(m => m.method === 'session/new').length,
+      1,
+      'auth reload must restore the existing session without falling back to a second session/new',
+    );
+    const loads = recorded.filter(m => (m.method === 'session/load' || m.method === 'session/resume') && m.params?.sessionId === sessionId);
+    assert.match(loads.at(-1)?.params?._meta?.antigravity?.systemPrompt?.append ?? '', /Post-reload rules\./);
+
+    // Subsequent turn at the same epoch reuses the rebuilt worker.
+    await runTurn('creq_23456789ag', { BB_THREAD_ID: 'thr_auth_reload', BB_ANTIGRAVITY_AUTH_EPOCH: '1-a1b2c3d4' });
+    assert.equal(launches().length, 2, 'same auth epoch must not respawn again');
+  });
+});
+
+test('mid-turn turn/steer pins the active auth epoch so reload-auth waits for the next turn/start', { skip: process.platform === 'win32' }, async t => {
+  const agent = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
+  const { root, env, launches } = setupFakeAgy(t, agent);
+  const dataDir = join(root, 'bridge-data');
+
+  await withHost({ ...env, BB_TEST_DATA_DIR: dataDir, AGY_TEST_STEER_STREAM: '1' }, async ({ call, messages, waitFor }) => {
+    const base = sessionParams(root, 'thr_steer_pin');
+    const started = await call('thread/start', {
+      ...base,
+      options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_steer_pin' } },
+    });
+    const sessionId = started.result?.providerThreadId;
+    assert.ok(sessionId);
+
+    assert.ok((await call('turn/start', {
+      ...base,
+      providerThreadId: sessionId,
+      clientRequestId: 'creq_23456789ba',
+      input: [{ type: 'text', text: 'start streaming' }],
+      options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_steer_pin' } },
+    })).result);
+    await waitFor(m => m.params?.deltas?.some(
+      d => d.kind === 'item.textDelta' && d.channel === 'agentMessage' && d.text === 'half written reply',
+    ));
+
+    // Steer arrives with a new BB_ANTIGRAVITY_AUTH_EPOCH after reload-auth; worker must NOT rebuild mid-turn.
+    const steerFrom = messages.length;
+    assert.ok((await call('turn/steer', {
+      ...base,
+      providerThreadId: sessionId,
+      expectedTurnId: 'turn-1',
+      clientRequestId: 'creq_23456789bb',
+      input: [{ type: 'text', text: 'redirect mid-turn' }],
+      options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_steer_pin', BB_ANTIGRAVITY_AUTH_EPOCH: '1-deadbeef' } },
+    })).result);
+    await waitFor(m => messages.indexOf(m) >= steerFrom && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+    assert.equal(launches().length, 1, 'turn/steer must not rebuild the worker mid-turn');
+    assert.equal(
+      messages.slice(steerFrom).some(m => m.method === 'session/replaced'),
+      false,
+      'turn/steer must not emit session/replaced mid-turn',
+    );
+
+    // Next turn/start applies the new epoch and rebuilds cleanly between turns.
+    const nextFrom = messages.length;
+    assert.ok((await call('turn/start', {
+      ...base,
+      providerThreadId: sessionId,
+      clientRequestId: 'creq_23456789bc',
+      input: [{ type: 'text', text: 'next turn' }],
+      options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_steer_pin', BB_ANTIGRAVITY_AUTH_EPOCH: '1-deadbeef' } },
+    })).result);
+    await waitFor(m => messages.indexOf(m) >= nextFrom && m.method === 'session/replaced');
+    assert.equal(launches().length, 2, 'next turn/start must rebuild the worker for the new auth epoch');
+  });
+});
+
+test('auth reload refuses silent fallback to session/new when agy cannot restore the existing conversation', { skip: process.platform === 'win32' }, async t => {
+  const agent = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
+  const { root, env } = setupFakeAgy(t, agent);
+  const dataDir = join(root, 'bridge-data');
+  const recordFile = join(root, 'record.jsonl');
+  const readRecorded = () => readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+
+  await withHost({ ...env, BB_TEST_DATA_DIR: dataDir, RECORD_FILE: recordFile, AGY_TEST_FAIL_RESUME: '1' }, async ({ call, waitFor }) => {
+    const base = sessionParams(root, 'thr_restore_guard');
+    const started = await call('thread/start', {
+      ...base,
+      options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_restore_guard' } },
+    });
+    const sessionId = started.result?.providerThreadId;
+    assert.ok(sessionId);
+
+    assert.ok((await call('turn/start', {
+      ...base,
+      providerThreadId: sessionId,
+      clientRequestId: 'creq_23456789ca',
+      input: [{ type: 'text', text: 'first turn' }],
+      options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_restore_guard' } },
+    })).result);
+    await waitFor(m => m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+    const promptsBefore = readRecorded().filter(m => m.method === 'session/prompt').length;
+
+    // Auth reload turn fails because agy rejects restore; proxy must refuse session/new and never send the prompt.
+    const failed = await call('turn/start', {
+      ...base,
+      providerThreadId: sessionId,
+      clientRequestId: 'creq_23456789cb',
+      input: [{ type: 'text', text: 'do not lose history' }],
+      options: {
+        ...base.options,
+        envVars: { BB_THREAD_ID: 'thr_restore_guard', BB_ANTIGRAVITY_AUTH_EPOCH: '1-cafebabe' },
+        instructions: 'Fresh rules.',
+      },
+    });
+    assert.ok(failed.error, 'turn/start must fail when restore fails during auth reload');
+    assert.match(failed.error.message, /Refusing to start an empty session/i);
+
+    // Retry must STILL refuse session/new (committed auth epoch did not advance on the failed turn).
+    const retryFailed = await call('turn/start', {
+      ...base,
+      providerThreadId: sessionId,
+      clientRequestId: 'creq_23456789cc',
+      input: [{ type: 'text', text: 'retry without losing history' }],
+      options: {
+        ...base.options,
+        envVars: { BB_THREAD_ID: 'thr_restore_guard', BB_ANTIGRAVITY_AUTH_EPOCH: '1-cafebabe' },
+        instructions: 'Fresh rules.',
+      },
+    });
+    assert.ok(retryFailed.error, 'retry must still guard against empty-session fallback');
+    assert.match(retryFailed.error.message, /Refusing to start an empty session/i);
+
+    const recorded = readRecorded();
+    assert.equal(recorded.filter(m => m.method === 'session/new').length, 1, 'no second session/new may reach agy');
+    assert.equal(recorded.filter(m => m.method === 'session/prompt').length, promptsBefore, 'prompt must never run on an empty session');
+  });
+});
+
+test('released thread/resume with active auth reload marker guards against empty-session fallback and fails closed when proxy is disabled', { skip: process.platform === 'win32' }, async t => {
+  const agent = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
+  const { root, env, launches } = setupFakeAgy(t, agent);
+  const dataDir = join(root, 'bridge-data');
+  const recordFile = join(root, 'record.jsonl');
+
+  await withHost({ ...env, BB_TEST_DATA_DIR: dataDir, RECORD_FILE: recordFile, AGY_TEST_FAIL_RESUME: '1' }, async ({ call }) => {
+    const base = sessionParams(root, 'thr_released_guard');
+    // 1. Proxy disabled -> fails closed before spawning agy.
+    const disabledRes = await call('thread/resume', {
+      ...base,
+      providerThreadId: 'released-session-1',
+      options: {
+        ...base.options,
+        envVars: { BB_THREAD_ID: 'thr_released_guard', BB_ANTIGRAVITY_AUTH_EPOCH: '1-deadbeef', BB_AGY_ACP_PROXY: '0' },
+      },
+    });
+    assert.ok(disabledRes.error, 'auth reload resume must fail closed when ACP proxy is disabled');
+    assert.match(disabledRes.error.message, /restore guard/i);
+    assert.equal(launches().length, 0, 'disabled proxy guard must reject before launching agy');
+
+    // 2. Proxy enabled, agy rejects restore -> proxy refuses session/new fallback.
+    const failedResume = await call('thread/resume', {
+      ...base,
+      providerThreadId: 'released-session-1',
+      options: {
+        ...base.options,
+        envVars: { BB_THREAD_ID: 'thr_released_guard', BB_ANTIGRAVITY_AUTH_EPOCH: '1-deadbeef' },
+      },
+    });
+    assert.ok(failedResume.error, 'released thread/resume with active auth reload must reject empty-session fallback');
+    assert.match(failedResume.error.message, /Refusing to start an empty session/i);
+    const recorded = readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+    assert.equal(recorded.filter(m => m.method === 'session/new').length, 0, 'no session/new may reach agy');
+
+    // 3. Worker originally started with BB_AGY_ACP_PROXY=0 must reject an in-place auth reload even if BB_AGY_ACP_PROXY=0 is later removed.
+    const directBase = sessionParams(root, 'thr_direct_worker');
+    directBase.options.providerOptions.acpLaunchSpec.env = {};
+    const startedDirect = await call('thread/start', {
+      ...directBase,
+      options: { ...directBase.options, envVars: { BB_THREAD_ID: 'thr_direct_worker', BB_AGY_ACP_PROXY: '0' } },
+    });
+    assert.ok(startedDirect.result?.providerThreadId, JSON.stringify(startedDirect));
+    const directReload = await call('turn/start', {
+      ...directBase,
+      providerThreadId: startedDirect.result.providerThreadId,
+      clientRequestId: 'creq_23456789da',
+      input: [{ type: 'text', text: 'reload after re-enabling proxy' }],
+      options: { ...directBase.options, envVars: { BB_THREAD_ID: 'thr_direct_worker', BB_ANTIGRAVITY_AUTH_EPOCH: '1-deadbeef' } },
+    });
+    assert.ok(directReload.error, 'in-place auth reload on a direct-launched worker must fail closed');
+    assert.match(directReload.error.message, /without the ACP proxy wrapper/i);
+  });
+});
+
+test('session coordinator fails closed when launch resolution leaves acpLaunchSpec unwrapped (missing proxy artifact)', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-unwrapped-spec-'));
+  const coordinator = createSessionInstructionsCoordinator();
+  try {
+    const unwrappedSpec = { displayName: 'Antigravity CLI', command: '/usr/local/bin/agy', args: ['acp'], env: {} };
+    // Start succeeded without proxy wrapper (e.g. missing cached proxy artifact fallback).
+    assert.equal(coordinator.handleInboundRequest({
+      id: 1,
+      method: 'thread/start',
+      params: { threadId: 'thr_unwrapped', options: { envVars: { BB_THREAD_ID: 'thr_unwrapped' }, providerOptions: { acpLaunchSpec: unwrappedSpec } } },
+    }, root), undefined);
+
+    // Subsequent auth-reload turn/start must fail closed even if the new request carries a wrapped spec.
+    const reloadErr = coordinator.handleInboundRequest({
+      id: 2,
+      method: 'turn/start',
+      params: {
+        threadId: 'thr_unwrapped',
+        options: {
+          envVars: { BB_THREAD_ID: 'thr_unwrapped', BB_ANTIGRAVITY_AUTH_EPOCH: '1-abcd1234' },
+          providerOptions: { acpLaunchSpec: { ...unwrappedSpec, args: ['/plugin/host.js', AGY_ACP_PROXY_FLAG, 'agy', 'acp'] } },
+        },
+      },
+    }, root);
+    assert.ok(reloadErr, 'in-place reload of an unwrapped worker must be rejected');
+    assert.match(reloadErr.message, /without the ACP proxy wrapper/i);
+
+    // Guarded thread/resume with an unwrapped spec must also fail closed.
+    const resumeErr = coordinator.handleInboundRequest({
+      id: 3,
+      method: 'thread/resume',
+      params: {
+        threadId: 'thr_unwrapped_resume',
+        options: {
+          envVars: { BB_THREAD_ID: 'thr_unwrapped_resume', BB_ANTIGRAVITY_AUTH_EPOCH: '1-abcd1234' },
+          providerOptions: { acpLaunchSpec: unwrappedSpec },
+        },
+      },
+    }, root);
+    assert.ok(resumeErr, 'guarded thread/resume with unwrapped spec must fail closed');
+    assert.match(resumeErr.message, /restore guard/i);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-antigravity-plus",
-  "version": "0.2.10",
+  "version": "0.2.11",
   "type": "module",
   "license": "MIT",
   "author": "Tim Sherstyuk",
@@ -27,6 +27,7 @@
     "host.ts",
     "app.tsx",
     "cli.ts",
+    "auth-reload.ts",
     "auto-compaction.ts",
     "profile-bindings.ts",
     "background-tasks.ts",

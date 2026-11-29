@@ -86,15 +86,16 @@ function serverNames(mcpServers: unknown): string[] {
 }
 
 /**
- * The allow-once option id when `message` asks to run a tool of the session's bb-bridge server.
- * Refuses when another server's name would also produce the `mcp_bb-bridge_` prefix.
+ * The allow-once option id when `message` asks to run a tool of the session's unique bb-bridge server.
+ * Refuses duplicate `bb-bridge` entries or any other server whose name starts with `bb-bridge_`.
  */
 function bbBridgeAllowOptionId(message: Json, mcpServers: unknown): string | undefined {
   const params = message.params;
   const name = params?.toolCall?.name;
   if (typeof name !== "string" || !name.startsWith(BB_BRIDGE_TOOL_PREFIX) || name.length === BB_BRIDGE_TOOL_PREFIX.length) return undefined;
   const names = serverNames(mcpServers);
-  if (!names.includes(BB_BRIDGE_MCP_SERVER)) return undefined;
+  const exactMatches = names.filter(server => server === BB_BRIDGE_MCP_SERVER).length;
+  if (exactMatches !== 1) return undefined;
   if (names.some(server => server !== BB_BRIDGE_MCP_SERVER && server.startsWith(`${BB_BRIDGE_MCP_SERVER}_`))) return undefined;
   const option = Array.isArray(params.options)
     ? params.options.find((candidate: Json) => candidate?.kind === "allow_once" && typeof candidate.optionId === "string")
@@ -165,18 +166,37 @@ function pendingInstructionsFile(stateDir: string | undefined, threadId: unknown
   return stateDir && isSafeProxyStateId(threadId) ? join(stateDir, PENDING_DIR_NAME, `${threadId}.json`) : undefined;
 }
 
-/** Stages fresh launch instructions for a resumed or forked thread in its own namespace. */
-function writePendingInstructions(stateDir: string | undefined, threadId: string, instructions: string): void {
+interface PendingLaunchRecord {
+  instructions?: string;
+  requireRestore?: boolean;
+}
+
+/** Stages fresh launch instructions / restore guards for a resumed, forked, or auth-reloaded thread. */
+function writePendingLaunch(
+  stateDir: string | undefined,
+  threadId: string,
+  record: PendingLaunchRecord,
+): boolean {
   const file = pendingInstructionsFile(stateDir, threadId);
-  if (!file || !stateDir) return;
+  if (!file || !stateDir) return false;
   const pendingDir = join(stateDir, PENDING_DIR_NAME);
   const temp = `${file}.${process.pid}.tmp`;
   try {
     mkdirSync(pendingDir, { recursive: true, mode: 0o700 });
-    writeFileSync(temp, `${JSON.stringify({ version: 1, instructions })}\n`, { mode: 0o600 });
+    writeFileSync(
+      temp,
+      `${JSON.stringify({
+        version: 1,
+        ...(record.instructions !== undefined ? { instructions: record.instructions } : {}),
+        ...(record.requireRestore ? { requireRestore: true } : {}),
+      })}\n`,
+      { mode: 0o600 },
+    );
     renameSync(temp, file);
+    return true;
   } catch {
     try { unlinkSync(temp); } catch { /* Best effort. */ }
+    return false;
   }
 }
 
@@ -186,19 +206,24 @@ function clearPendingInstructions(stateDir: string | undefined, threadId: unknow
   try { rmSync(file, { force: true }); } catch { /* Best effort. */ }
 }
 
-/** Reads and unlinks staged launch instructions for this proxy's thread, if present. */
-function consumePendingInstructions(stateDir: string | undefined, threadId: unknown): string | undefined {
+/** Reads and unlinks staged launch state for this proxy's thread, if present. */
+function consumePendingLaunch(stateDir: string | undefined, threadId: unknown): PendingLaunchRecord {
   const file = pendingInstructionsFile(stateDir, threadId);
-  if (!file) return undefined;
-  let instructions: string | undefined;
+  if (!file) return {};
+  const result: PendingLaunchRecord = {};
   try {
     const parsed = JSON.parse(readFileSync(file, "utf8"));
-    if (parsed?.version === 1 && typeof parsed.instructions === "string" && parsed.instructions.trim().length > 0) {
-      instructions = parsed.instructions;
+    if (parsed?.version === 1) {
+      if (typeof parsed.instructions === "string" && parsed.instructions.trim().length > 0) {
+        result.instructions = parsed.instructions;
+      }
+      if (parsed.requireRestore === true) {
+        result.requireRestore = true;
+      }
     }
   } catch {}
   try { rmSync(file, { force: true }); } catch { /* Best effort. */ }
-  return instructions;
+  return result;
 }
 
 function parseSkillRoots(roots: unknown): ConfiguredSkillRoot[] | undefined {
@@ -235,46 +260,171 @@ export function isAgyAcpProxyDisabledForRequest(request: unknown): boolean {
   return switches.some(env => env?.[AGY_ACP_PROXY_SWITCH_ENV] === "0");
 }
 
+const AUTH_EPOCH_ENV_KEY = "BB_ANTIGRAVITY_AUTH_EPOCH";
+
+function readAuthEpochMarker(envVars: unknown): string | undefined {
+  if (!envVars || typeof envVars !== "object" || Array.isArray(envVars)) return undefined;
+  const value = (envVars as Record<string, unknown>)[AUTH_EPOCH_ENV_KEY];
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function isProxyActiveForRequest(record: Record<string, any>): boolean {
+  if (isAgyAcpProxyDisabledForRequest(record)) return false;
+  const spec = record.params?.options?.providerOptions?.acpLaunchSpec;
+  if (spec && typeof spec === "object") {
+    return Array.isArray(spec.args) && spec.args[1] === AGY_ACP_PROXY_FLAG;
+  }
+  return true;
+}
+
+const AUTH_RELOAD_GUARD_UNAVAILABLE =
+  "Cannot safely reload Antigravity auth without the ACP proxy restore guard. Re-enable the ACP proxy (unset BB_AGY_ACP_PROXY=0) and ensure the plugin artifact and state directory are available, then retry.";
+const AUTH_RELOAD_DIRECT_WORKER_UNSUPPORTED =
+  "Cannot safely reload Antigravity auth in place on a session launched without the ACP proxy wrapper. Stop the thread (`bb thread stop`) with the ACP proxy enabled so the next turn resumes through the restore guard.";
+
+export interface SessionCoordinatorError {
+  id: string | number;
+  message: string;
+}
+
 /**
- * Tracks BB `skills/configure` roots and stages fresh `options.instructions` for
- * `thread/resume` and `thread/fork` so the ACP proxy refreshes `systemPrompt.append`.
+ * Tracks BB `skills/configure` roots and the plugin-owned non-secret `BB_ANTIGRAVITY_AUTH_EPOCH`
+ * marker per thread. Stages fresh instructions on `thread/resume`, `thread/fork`, and
+ * auth-reload `turn/start` rebuilds (with `requireRestore: true` whenever an auth reload marker
+ * is active on resume or changes on turn/start), fails closed if the restore guard cannot be
+ * staged or the existing worker was launched without the proxy, advances committed auth markers
+ * only after the bridge accepts the request, and pins `turn/steer` to the active turn's marker
+ * so steering never reloads a worker mid-turn.
  */
 export function createSessionInstructionsCoordinator() {
   let configuredSkillRoots: ConfiguredSkillRoot[] | undefined;
+  const committedAuthEpoch = new Map<string, string | undefined>();
+  const workerProxiedByThread = new Map<string, boolean>();
+  const pendingAuthEpochByRequestId = new Map<string | number, { threadId: string; authEpoch: string | undefined }>();
+
+  const stageForThread = (
+    record: Record<string, any>,
+    threadId: string,
+    stateDir: string | undefined,
+    requireRestore: boolean,
+  ): boolean => {
+    if (!isProxyActiveForRequest(record)) {
+      clearPendingInstructions(stateDir, threadId);
+      return !requireRestore;
+    }
+    const fresh = composeSessionInstructions(record.params?.options?.instructions, configuredSkillRoots);
+    if (fresh !== undefined || requireRestore) {
+      const written = writePendingLaunch(stateDir, threadId, {
+        ...(fresh !== undefined ? { instructions: fresh } : {}),
+        ...(requireRestore ? { requireRestore: true } : {}),
+      });
+      return !requireRestore || written;
+    }
+    clearPendingInstructions(stateDir, threadId);
+    return true;
+  };
 
   return {
-    handleInboundRequest(request: unknown, stateDir: string | undefined): void {
-      if (!request || typeof request !== "object" || Array.isArray(request)) return;
+    handleInboundRequest(request: unknown, stateDir: string | undefined): SessionCoordinatorError | undefined {
+      if (!request || typeof request !== "object" || Array.isArray(request)) return undefined;
       const record = request as Record<string, any>;
       const method = record.method;
       const params = record.params && typeof record.params === "object" && !Array.isArray(record.params)
         ? (record.params as Record<string, any>)
         : undefined;
-      if (!params) return;
+      if (!params) return undefined;
 
       if (method === "skills/configure") {
         const roots = parseSkillRoots(params.roots);
         if (roots !== undefined) configuredSkillRoots = roots;
-        return;
+        return undefined;
       }
 
-      if (method === "thread/stop" || method === "thread/discard" || method === "thread/start") {
+      const threadId = isSafeProxyStateId(params.threadId) ? params.threadId : undefined;
+      if (method === "thread/stop" || method === "thread/discard") {
+        if (threadId) {
+          committedAuthEpoch.delete(threadId);
+          workerProxiedByThread.delete(threadId);
+          for (const [reqId, pending] of pendingAuthEpochByRequestId) {
+            if (pending.threadId === threadId) pendingAuthEpochByRequestId.delete(reqId);
+          }
+        }
         clearPendingInstructions(stateDir, params.threadId);
-        return;
+        return undefined;
+      }
+      if (!threadId) return undefined;
+
+      const envVars = params.options?.envVars;
+      const authEpoch = readAuthEpochMarker(envVars);
+      const reqId = typeof record.id === "string" || typeof record.id === "number" ? record.id : undefined;
+
+      if (method === "thread/start") {
+        committedAuthEpoch.set(threadId, authEpoch);
+        workerProxiedByThread.set(threadId, isProxyActiveForRequest(record));
+        clearPendingInstructions(stateDir, threadId);
+        return undefined;
       }
 
-      if (method !== "thread/resume" && method !== "thread/fork") return;
-      if (!isSafeProxyStateId(params.threadId)) return;
-      if (isAgyAcpProxyDisabledForRequest(record)) {
-        clearPendingInstructions(stateDir, params.threadId);
-        return;
+      if (method === "thread/resume" || method === "thread/fork") {
+        const requireRestore = method === "thread/resume" && authEpoch !== undefined;
+        if (!stageForThread(record, threadId, stateDir, requireRestore)) {
+          return reqId !== undefined ? { id: reqId, message: AUTH_RELOAD_GUARD_UNAVAILABLE } : undefined;
+        }
+        workerProxiedByThread.set(threadId, isProxyActiveForRequest(record));
+        if (requireRestore && reqId !== undefined) {
+          pendingAuthEpochByRequestId.set(reqId, { threadId, authEpoch });
+        } else {
+          committedAuthEpoch.set(threadId, authEpoch);
+        }
+        return undefined;
       }
 
-      const fresh = composeSessionInstructions(params.options?.instructions, configuredSkillRoots);
-      if (fresh !== undefined) {
-        writePendingInstructions(stateDir, params.threadId, fresh);
-      } else {
-        clearPendingInstructions(stateDir, params.threadId);
+      if (method === "turn/steer") {
+        // Pin steering to the active turn's auth marker so a reload-auth never interrupts a live turn.
+        if (committedAuthEpoch.has(threadId) && envVars && typeof envVars === "object" && !Array.isArray(envVars)) {
+          const pinned = committedAuthEpoch.get(threadId);
+          if (pinned === undefined) {
+            delete (envVars as Record<string, unknown>)[AUTH_EPOCH_ENV_KEY];
+          } else {
+            (envVars as Record<string, unknown>)[AUTH_EPOCH_ENV_KEY] = pinned;
+          }
+        }
+        return undefined;
+      }
+
+      if (method === "turn/start") {
+        if (!committedAuthEpoch.has(threadId)) {
+          committedAuthEpoch.set(threadId, authEpoch);
+          return undefined;
+        }
+        const previous = committedAuthEpoch.get(threadId);
+        const hasPopulatedEnv = Boolean(
+          envVars && typeof envVars === "object" && !Array.isArray(envVars) && Object.keys(envVars).length > 0,
+        );
+        if (hasPopulatedEnv && authEpoch !== previous) {
+          if (workerProxiedByThread.get(threadId) === false) {
+            return reqId !== undefined ? { id: reqId, message: AUTH_RELOAD_DIRECT_WORKER_UNSUPPORTED } : undefined;
+          }
+          if (!stageForThread(record, threadId, stateDir, true)) {
+            return reqId !== undefined ? { id: reqId, message: AUTH_RELOAD_GUARD_UNAVAILABLE } : undefined;
+          }
+          if (reqId !== undefined) pendingAuthEpochByRequestId.set(reqId, { threadId, authEpoch });
+        }
+      }
+      return undefined;
+    },
+
+    processStdoutMessage(message: unknown): void {
+      if (!message || typeof message !== "object" || Array.isArray(message)) return;
+      const record = message as Record<string, any>;
+      if (record.method !== undefined) return;
+      const id = record.id;
+      if (typeof id !== "string" && typeof id !== "number") return;
+      const pending = pendingAuthEpochByRequestId.get(id);
+      if (!pending) return;
+      pendingAuthEpochByRequestId.delete(id);
+      if (!record.error) {
+        committedAuthEpoch.set(pending.threadId, pending.authEpoch);
       }
     },
   };
@@ -397,6 +547,8 @@ export interface AgyAcpProxyOptions {
   store: InstructionStore;
   /** Fresh BB instructions staged for this launch (e.g. thread/resume or thread/fork). */
   launchInstructions?: string;
+  /** Refuse falling back to `session/new` if restoring the existing session fails (auth-reload guard). */
+  requireRestore?: boolean;
   /** Copies an agy conversation and returns the new id; when set, the proxy advertises session/fork. */
   fork?(sourceSessionId: string): string;
   log?(message: string): void;
@@ -406,10 +558,14 @@ export class AgyAcpProxy {
   private readonly sessions = new Map<string, SessionContext>();
   private readonly newSessionRequests = new Map<unknown, SessionContext>();
   private readonly initializeRequests = new Set<unknown>();
+  private readonly restoreRequests = new Set<unknown>();
+  private readonly cancelledSessions = new Set<string>();
   private nativeFork = false;
   private launchInstructions: string | undefined;
+  private readonly requireRestore: boolean;
+  private restoreFailedMessage: string | undefined;
   private readonly compactions = new Map<unknown, { sessionId: string; text: string; modelActed: boolean }>();
-  private readonly promptRequests = new Set<unknown>();
+  private readonly promptRequests = new Map<unknown, string | undefined>();
   private readonly internal = new Map<string, (response: Json) => void>();
   private readonly queue: string[] = [];
   private blocked = 0;
@@ -419,6 +575,7 @@ export class AgyAcpProxy {
   constructor(options: AgyAcpProxyOptions) {
     this.options = options;
     this.launchInstructions = options.launchInstructions;
+    this.requireRestore = options.requireRestore === true;
   }
 
   fromClient(line: string): void {
@@ -428,6 +585,11 @@ export class AgyAcpProxy {
     }
     const message = parse(line);
     if (!message) return this.options.toAgent(line);
+    if (message.method === "session/cancel") {
+      const cancelSessionId = message.params?.sessionId;
+      if (typeof cancelSessionId === "string") this.cancelledSessions.add(cancelSessionId);
+      return this.options.toAgent(line);
+    }
     if (isRequest(message)) {
       const params: Json = message.params && typeof message.params === "object" ? message.params : {};
       switch (message.method) {
@@ -435,31 +597,65 @@ export class AgyAcpProxy {
           if (this.options.fork) this.initializeRequests.add(message.id);
           break;
         case "session/new":
+          if (this.requireRestore) {
+            const detail = this.restoreFailedMessage ?? "session restore did not succeed";
+            this.options.toClient(JSON.stringify({
+              jsonrpc: "2.0",
+              id: message.id,
+              error: {
+                code: -32000,
+                message: `Could not restore the existing Antigravity conversation after auth reload (${detail}). Refusing to start an empty session so your history is preserved. Retry or switch back to the original account.`,
+              },
+            }));
+            return;
+          }
           this.newSessionRequests.set(message.id, { cwd: params.cwd, mcpServers: params.mcpServers });
           break;
         case "session/fork":
           if (this.options.fork && !this.nativeFork) return this.forkSession(message, params);
+          this.newSessionRequests.set(message.id, { cwd: params.cwd, mcpServers: params.mcpServers });
+          break;
+        case "session/close":
+          if (typeof params.sessionId === "string") {
+            this.sessions.delete(params.sessionId);
+            this.cancelledSessions.delete(params.sessionId);
+          }
           break;
         case "session/load":
         case "session/resume":
+          if (this.requireRestore) this.restoreRequests.add(message.id);
           return this.options.toAgent(this.reapplyInstructions(message, params) ?? line);
-        case "session/prompt":
-          this.promptRequests.add(message.id);
-          if (isCompactPrompt(params) && typeof params.sessionId === "string") {
-            this.compactions.set(message.id, { sessionId: params.sessionId, text: "", modelActed: false });
+        case "session/prompt": {
+          const promptSessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
+          if (promptSessionId) this.cancelledSessions.delete(promptSessionId);
+          this.promptRequests.set(message.id, promptSessionId);
+          if (isCompactPrompt(params) && promptSessionId) {
+            this.compactions.set(message.id, { sessionId: promptSessionId, text: "", modelActed: false });
           }
           if (this.liftInstructions(message, params, line)) return;
           break;
+        }
       }
     }
     this.options.toAgent(line);
+  }
+
+  private hasActiveCompaction(sessionId: string): boolean {
+    for (const compaction of this.compactions.values()) {
+      if (compaction.sessionId === sessionId) return true;
+    }
+    return false;
   }
 
   fromAgent(line: string): void {
     const message = parse(line);
     if (message?.method === "session/request_permission" && isRequest(message)) {
       const sessionId = message.params?.sessionId;
-      const session = typeof sessionId === "string" ? this.sessions.get(sessionId) : undefined;
+      const canAutoApprove =
+        typeof sessionId === "string" &&
+        !this.cancelledSessions.has(sessionId) &&
+        !this.hasActiveCompaction(sessionId);
+      const session = canAutoApprove ? this.sessions.get(sessionId) : undefined;
       const optionId = session ? bbBridgeAllowOptionId(message, session.mcpServers) : undefined;
       if (optionId) {
         return this.options.toAgent(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { outcome: { outcome: "selected", optionId } } }));
@@ -512,6 +708,12 @@ export class AgyAcpProxy {
             },
           },
         }));
+      }
+      if (this.restoreRequests.delete(message.id) && message.error) {
+        this.restoreFailedMessage =
+          typeof message.error.message === "string" && message.error.message.trim().length > 0
+            ? message.error.message.trim()
+            : JSON.stringify(message.error);
       }
       if (this.initializeRequests.delete(message.id) && message.result) {
         if (message.result?.agentCapabilities?.sessionCapabilities?.fork !== undefined) {
@@ -710,7 +912,7 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
   const appDataDir = resolveAgyAppDataDir(args);
   const stateDir = process.env[AGY_ACP_PROXY_STATE_DIR_ENV] || undefined;
   const threadId = process.env[AGY_ACP_PROXY_THREAD_ID_ENV] || undefined;
-  const launchInstructions = disabled ? undefined : consumePendingInstructions(stateDir, threadId);
+  const pendingLaunch = disabled ? {} : consumePendingLaunch(stateDir, threadId);
   if (stateDir && !disabled) setImmediate(() => pruneInstructionStore(stateDir, appDataDir));
   const childEnv = { ...process.env };
   delete childEnv.ELECTRON_RUN_AS_NODE;
@@ -732,7 +934,8 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
     toAgent,
     toClient,
     store: createInstructionStore(stateDir, appDataDir, log),
-    ...(launchInstructions !== undefined ? { launchInstructions } : {}),
+    ...(pendingLaunch.instructions !== undefined ? { launchInstructions: pendingLaunch.instructions } : {}),
+    ...(pendingLaunch.requireRestore ? { requireRestore: true } : {}),
     ...(Database ? { fork: (sourceId: string) => forkAgyConversation(appDataDir, sourceId, Database, undefined, log) } : {}),
     log,
   });

@@ -340,14 +340,23 @@ const providerUsageSourceContract = defineRpcContract({
 
 const resourceIdTupleSchema = z.tuple([z.string().min(1), z.string().min(1)]);
 
-export function registerAntigravityUsageSource(bb: BbPluginApi) {
-  if (!bb.rpc || !bb.sdk) return;
+export function registerAntigravityUsageSource(bb: BbPluginApi): { clearCache(hostId?: string): void } {
+  if (!bb.rpc || !bb.sdk) return { clearCache() {} };
 
   type CachedObservation = z.infer<typeof getResourceOutputSchema>;
   const cache = new Map<string, CachedObservation>();
-  const inflight = new Map<string, { refresh: boolean; promise: Promise<CachedObservation> }>();
+  const inflight = new Map<string, { refresh: boolean; generation: number; promise: Promise<CachedObservation> }>();
+  let globalGeneration = 0;
+  const hostGenerations = new Map<string, number>();
+  const lastFreshGeneration = new Map<string, number>();
 
-  const loadResource = async (resourceId: string, refresh: boolean): Promise<CachedObservation> => {
+  const generationForHost = (hostId: string): number => globalGeneration + (hostGenerations.get(hostId) ?? 0);
+
+  const loadResource = async (
+    resourceId: string,
+    refresh: boolean,
+    expectedGeneration: number,
+  ): Promise<CachedObservation> => {
     const [hostId, providerId] = resourceIdTupleSchema.parse(JSON.parse(resourceId));
     const previous = cache.get(resourceId);
     const unavailable = (message: string): CachedObservation =>
@@ -384,8 +393,11 @@ export function registerAntigravityUsageSource(bb: BbPluginApi) {
       throw new Error("Usage resource no longer exists.");
     }
 
+    const needsGenerationRefresh =
+      expectedGeneration > 0 && (lastFreshGeneration.get(resourceId) ?? 0) < expectedGeneration;
     if (
       !refresh &&
+      !needsGenerationRefresh &&
       previous?.usage.status === "ok" &&
       previous.observedAt !== null &&
       Date.now() - previous.observedAt < USAGE_CACHE_TTL_MS
@@ -394,7 +406,11 @@ export function registerAntigravityUsageSource(bb: BbPluginApi) {
     }
 
     try {
-      const limits = await bb.sdk.system.usageLimits({ hostId, providerId, refresh });
+      const limits = await bb.sdk.system.usageLimits({
+        hostId,
+        providerId,
+        refresh: refresh || needsGenerationRefresh,
+      });
       const rawUsage = limits[providerId];
       if (!rawUsage) {
         throw new Error("Provider returned no usage information.");
@@ -419,7 +435,10 @@ export function registerAntigravityUsageSource(bb: BbPluginApi) {
             : {}),
         },
       });
-      cache.set(resourceId, result);
+      if (generationForHost(hostId) === expectedGeneration) {
+        cache.set(resourceId, result);
+        if (rawUsage.status === "ok") lastFreshGeneration.set(resourceId, expectedGeneration);
+      }
       return result;
     } catch {
       return unavailable("Usage could not be collected from this machine.");
@@ -427,16 +446,18 @@ export function registerAntigravityUsageSource(bb: BbPluginApi) {
   };
 
   const collectResource = async (resourceId: string, refresh: boolean): Promise<CachedObservation> => {
+    const [hostId] = resourceIdTupleSchema.parse(JSON.parse(resourceId));
+    const currentGeneration = generationForHost(hostId);
     const existing = inflight.get(resourceId);
     if (existing) {
-      if (!refresh || existing.refresh) return existing.promise;
+      if (existing.generation === currentGeneration && (!refresh || existing.refresh)) return existing.promise;
       await existing.promise.catch(() => {});
       return collectResource(resourceId, refresh);
     }
-    const promise = loadResource(resourceId, refresh).finally(() => {
-      inflight.delete(resourceId);
+    const promise = loadResource(resourceId, refresh, currentGeneration).finally(() => {
+      if (inflight.get(resourceId)?.promise === promise) inflight.delete(resourceId);
     });
-    inflight.set(resourceId, { refresh, promise });
+    inflight.set(resourceId, { refresh, generation: currentGeneration, promise });
     return promise;
   };
 
@@ -503,4 +524,23 @@ export function registerAntigravityUsageSource(bb: BbPluginApi) {
       experimental_description: "Host-local usage owned by the antigravity-plus provider plugin. Inventory reads metadata only. Independent of display plugins.",
     },
   );
+
+  return {
+    clearCache(hostId?: string) {
+      if (!hostId) {
+        globalGeneration += 1;
+        cache.clear();
+        return;
+      }
+      hostGenerations.set(hostId, (hostGenerations.get(hostId) ?? 0) + 1);
+      for (const cachedId of [...cache.keys()]) {
+        try {
+          const [cachedHostId] = resourceIdTupleSchema.parse(JSON.parse(cachedId));
+          if (cachedHostId === hostId) cache.delete(cachedId);
+        } catch {
+          // Ignore malformed keys here.
+        }
+      }
+    },
+  };
 }

@@ -23,7 +23,14 @@ createInterface({ input: process.stdin }).on('line', line => {
     _meta: { electronRunAsNode: process.env.ELECTRON_RUN_AS_NODE ?? null },
   } });
   if (m.method === 'session/new') send({ jsonrpc: '2.0', id: m.id, result: { sessionId } });
-  if (['session/resume', 'session/load', 'session/close'].includes(m.method)) send({ jsonrpc: '2.0', id: m.id, result: {} });
+  if (['session/resume', 'session/load'].includes(m.method)) {
+    if (process.env.AGY_TEST_FAIL_RESUME === '1') {
+      send({ jsonrpc: '2.0', id: m.id, error: { code: -32002, message: 'trajectory not found' } });
+    } else {
+      send({ jsonrpc: '2.0', id: m.id, result: {} });
+    }
+  }
+  if (m.method === 'session/close') send({ jsonrpc: '2.0', id: m.id, result: {} });
   if (m.method === 'session/cancel' && pendingSteerPromptId !== null) {
     const id = pendingSteerPromptId;
     pendingSteerPromptId = null;

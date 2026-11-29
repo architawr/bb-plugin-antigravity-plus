@@ -19,9 +19,12 @@ function readUtf8(relPath) {
   return readFileSync(join(ROOT, relPath), "utf8");
 }
 
-// 1. Runtime inspection of server.ts settings + provider registration
+// 1. Runtime inspection of server.ts settings + provider registration + CLI + env contribution
 let definedSettings = {};
 let registeredProvider = null;
+let contributedEnvProviderId = null;
+let contributedEnvResolver = null;
+let registeredCli = null;
 await plugin({
   settings: {
     define(descriptors) {
@@ -34,11 +37,32 @@ await plugin({
       registeredProvider = value;
       return { dispose() {} };
     },
+    experimental_contributeEnv(providerId, resolver) {
+      contributedEnvProviderId = providerId;
+      contributedEnvResolver = resolver;
+    },
+  },
+  cli: {
+    register(registration) {
+      registeredCli = registration;
+    },
   },
 });
 
 if (!registeredProvider) {
   fail("server.ts did not register a provider");
+}
+if (registeredProvider && (contributedEnvProviderId !== registeredProvider.id || typeof contributedEnvResolver !== "function")) {
+  fail(`server.ts contributed env for "${contributedEnvProviderId}" with resolver ${typeof contributedEnvResolver}, expected "${registeredProvider.id}" and function`);
+}
+if (
+  !registeredCli ||
+  registeredCli.name !== registeredProvider?.id ||
+  registeredCli.rendersHelp !== true ||
+  !registeredCli.commands?.some((cmd) => cmd.name === "reload-auth") ||
+  !registeredCli.commands?.some((cmd) => cmd.name === "status")
+) {
+  fail("server.ts did not register the antigravity-plus CLI with name, rendersHelp=true, reload-auth, and status");
 }
 try {
   if (registeredProvider) validatePluginProviderDeclaration(registeredProvider);

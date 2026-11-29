@@ -61,6 +61,7 @@ Start a multi-agent swarm with `/swarm`. Antigravity supports pinning different 
 - **Environment passthrough.** `BB_ANTIGRAVITY_GEMINI_DIR` and `BB_ANTIGRAVITY_APP_DATA_DIR` forward as `--gemini-dir` and `--app-data-dir`. `AGY_CLI_AUTO_COMPACT_OVERRIDE` (`agy 1.5.15+`, e.g. `80%` or `700K`) sets the auto-compaction threshold via `bb machine env`. Set `BB_AGY_ACP_PROXY=0` to bypass the local ACP proxy for troubleshooting.
 - **Native skills.** Workspace `.agents/skills` (ancestors) and `.agent/skills`; user `~/.gemini/antigravity-cli/skills`, `~/.gemini/skills`, `~/.gemini/config/skills`, and `~/.agents/skills`. CLI-internal builtin skills stay internal to `agy`.
 - **Usage limits.** Exposed via `provider/usage` and `provider-usage.v1` (`bb settings usage --refresh --json`).
+- **Switching Google accounts.** After signing out in `agy` (`/logout`) and signing into a new Google account (`agy acp --login`) in the same profile, run `bb antigravity-plus reload-auth` (supports `--host <id-or-name>` and `--json`). That invalidates the usage cache and advances a unique non-secret `BB_ANTIGRAVITY_AUTH_EPOCH` marker so already-loaded `agy acp` workers rebuild and restore existing threads on their next turn without interrupting in-flight turns or steers, refusing empty-session fallback if restore fails. Inspect with `bb antigravity-plus status`.
 
 ## Reporting bugs and contributing
 
