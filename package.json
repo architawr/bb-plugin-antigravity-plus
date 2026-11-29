@@ -41,6 +41,7 @@
     "swarm-board.ts",
     "acp-proxy.ts",
     "agy-fork.ts",
+    "quota-limit.ts",
     "dist/*.js",
     "dist/*.css",
     "dist/*.meta.json",

@@ -11,6 +11,7 @@ import { interceptSubagentApprovalMessage, isSubagentApprovalForDisabledThread, 
 import { readSwarmBoard } from "./swarm-board.ts";
 import { swarmHostContract } from "./swarm-contract.ts";
 import { readAntigravityProviderUsage } from "./usage.ts";
+import { createQuotaLimitTracker } from "./quota-limit.ts";
 import { AGY_LOGIN_COMMAND, MINIMUM_SUPPORTED_AGY_VERSION, planAntigravityInstallationRun, readAntigravityHealth, readAntigravityInstallationStatus } from "./maintenance.ts";
 import { resolveAntigravityCommand, resolveAntigravityLaunchSpec } from "./cli.ts";
 import { AGY_ACP_PROXY_FLAG, createSessionInstructionsCoordinator, runAgyAcpProxy } from "./acp-proxy.ts";
@@ -25,9 +26,14 @@ let trackerInstance: ReturnType<typeof createBackgroundTaskTracker> | null = nul
 let autoCompactionInstance: ReturnType<typeof createAutoCompactionTracker> | null = null;
 let profileBindings: ReturnType<typeof createProfileBindings> | undefined;
 let sessionInstructions: ReturnType<typeof createSessionInstructionsCoordinator> | undefined;
+let quotaLimits: ReturnType<typeof createQuotaLimitTracker> | undefined;
 
 function getProfileBindings() {
   return profileBindings ??= createProfileBindings();
+}
+
+function getQuotaLimits() {
+  return quotaLimits ??= createQuotaLimitTracker();
 }
 
 function getSessionInstructions() {
@@ -431,8 +437,9 @@ function processBridgeOutputLine(line: string): string[] {
   if (message?.method === "thread/delta" && typeof params?.threadId === "string" && Array.isArray(params.deltas)) {
     tasksChanged = getBackgroundTaskTracker().processStdoutMessage(message);
     const ordered = closeOpenAssistantStream(params.threadId, params.deltas, openAssistantStreams);
-    streamChanged = ordered !== params.deltas;
-    if (streamChanged) params.deltas = ordered;
+    const quotaChecked = getQuotaLimits().processDeltas(params.threadId, ordered);
+    streamChanged = quotaChecked !== params.deltas;
+    if (streamChanged) params.deltas = quotaChecked;
   }
   return [profileChanged || modesChanged || descriptionsChanged || compactionChanged || tasksChanged || streamChanged
     ? JSON.stringify(message)
@@ -456,6 +463,8 @@ function disposeTracker() {
   autoCompactionInstance?.dispose();
   profileBindings = undefined;
   sessionInstructions = undefined;
+  quotaLimits?.dispose();
+  quotaLimits = undefined;
   openAssistantStreams.clear();
   nativeAutoOffered.clear();
   nativeAutoWarned.clear();
