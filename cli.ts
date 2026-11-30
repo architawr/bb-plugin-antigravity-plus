@@ -1,10 +1,9 @@
 import { randomUUID } from "node:crypto";
 import {
   accessSync,
-  chmodSync,
   constants,
-  copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -12,6 +11,7 @@ import {
   rmSync,
   statSync,
   utimesSync,
+  writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, parse, resolve } from "node:path";
@@ -66,7 +66,9 @@ const PROXY_HOST_TOUCH_MS = 24 * 60 * 60 * 1000;
 
 function sameFileContent(left: string, right: string): boolean {
   try {
-    if (statSync(left).size !== statSync(right).size) return false;
+    const rightStat = lstatSync(right);
+    if (!rightStat.isFile()) return false;
+    if (statSync(left).size !== rightStat.size) return false;
     return readFileSync(left).equals(readFileSync(right));
   } catch {
     return false;
@@ -85,7 +87,10 @@ function pruneProxyHostCopies(cacheDir: string, keepDigest: string): void {
     if (!entry.isDirectory() || entry.name === keepDigest || !ARTIFACT_DIGEST_RE.test(entry.name)) continue;
     const dir = join(cacheDir, entry.name);
     try {
-      const newest = Math.max(...readdirSync(dir).map(name => statSync(join(dir, name)).mtimeMs));
+      const children = readdirSync(dir);
+      const newest = children.length === 0
+        ? statSync(dir).mtimeMs
+        : Math.max(...children.map(name => lstatSync(join(dir, name)).mtimeMs));
       if (newest < cutoff) rmSync(dir, { recursive: true, force: true });
     } catch {
       continue;
@@ -97,18 +102,17 @@ function pruneProxyHostCopies(cacheDir: string, keepDigest: string): void {
 // from it. BB deletes the artifact directory on plugin reload or upgrade, so a command that names the
 // artifact strands every session started before the reload. The proxy therefore launches from a copy
 // the plugin owns, one per build, which outlives the artifact.
-function stableProxyHostFile(hostFile: string, cacheDir: string): string | null {
+export function ensureStableProxyHostFile(hostFile: string, cacheDir: string): string | null {
   const digest = basename(dirname(hostFile));
   if (!ARTIFACT_DIGEST_RE.test(digest)) return null;
   const target = join(cacheDir, digest, basename(hostFile));
   try {
-    if (!existsSync(hostFile)) return statSync(target).isFile() ? keepProxyHostCopy(target) : null;
+    if (!existsSync(hostFile)) return lstatSync(target).isFile() ? keepProxyHostCopy(target) : null;
     if (!sameFileContent(hostFile, target)) {
       mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
       const temp = `${target}.${process.pid}.${randomUUID()}.tmp`;
       try {
-        copyFileSync(hostFile, temp);
-        chmodSync(temp, 0o600);
+        writeFileSync(temp, readFileSync(hostFile), { flag: "wx", mode: 0o600 });
         renameSync(temp, target);
       } finally {
         rmSync(temp, { force: true });
@@ -125,7 +129,7 @@ function stableProxyHostFile(hostFile: string, cacheDir: string): string | null 
 // Retention counts from the last launch, so a build that live sessions still use is not pruned.
 function keepProxyHostCopy(target: string): string {
   try {
-    if (Date.now() - statSync(target).mtimeMs > PROXY_HOST_TOUCH_MS) {
+    if (Date.now() - lstatSync(target).mtimeMs > PROXY_HOST_TOUCH_MS) {
       const now = new Date();
       utimesSync(target, now, now);
     }
@@ -137,11 +141,12 @@ function keepProxyHostCopy(target: string): string {
 
 function resolveProxyLaunchFile(proxy: AgyAcpProxyLaunch): string | null {
   if (!proxy.hostCacheDir) return resolveProxyHostFile(proxy.hostFile);
-  const stable = stableProxyHostFile(proxy.hostFile, proxy.hostCacheDir);
+  const stable = ensureStableProxyHostFile(proxy.hostFile, proxy.hostCacheDir);
   if (stable) return stable;
   const fallback = resolveProxyHostFile(proxy.hostFile);
   if (!fallback) return null;
-  return stableProxyHostFile(fallback, proxy.hostCacheDir) ?? fallback;
+  if (fallback === proxy.hostFile) return fallback;
+  return ensureStableProxyHostFile(fallback, proxy.hostCacheDir) ?? fallback;
 }
 
 function isAbsoluteDirectory(path: string): boolean {

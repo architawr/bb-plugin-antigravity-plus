@@ -1,6 +1,6 @@
 # Provider capabilities
 
-Verified against Antigravity CLI 1.5.16 on macOS (BB Desktop), 1.5.14 on Linux, and 1.5.1+ on Windows with BB SDK 0.6.157. A terminal CLI feature does not imply that the same feature is exposed through ACP.
+Verified against Antigravity CLI 1.5.20 on macOS (BB Desktop), 1.5.14 on Linux, and 1.5.1+ on Windows with BB SDK 0.6.157. A terminal CLI feature does not imply that the same feature is exposed through ACP.
 
 | Feature | Current integration |
 | --- | --- |
@@ -17,14 +17,14 @@ Verified against Antigravity CLI 1.5.16 on macOS (BB Desktop), 1.5.14 on Linux, 
 | Model catalog and reasoning | Host-scoped model cache (`models.scope: "host"`); supports `low`, `medium`, `high`, `xhigh`, and `max` depending on model and account |
 | Plan | BB's `/plan` composer action selects native Plan. The plugin hides the CLI's raw mode select. Plan takes precedence over native Auto. |
 | Accept edits / Full access | Shared bridge permission policy |
-| Per-session worker isolation | `--process-per-session` gives each thread its own worker. The proxy strips `ELECTRON_RUN_AS_NODE` before launching `agy` or probing its version. |
+| Per-session worker isolation | `--process-per-session` gives each thread its own worker. The proxy strips `ELECTRON_RUN_AS_NODE` before launching `agy` or probing its version, launches from a plugin-owned `acp-proxy/host/<digest>/` copy, and repoints BB's `bb-bridge` MCP server to that copy so live sessions survive plugin reloads and upgrades. |
 | CLI terminal sandbox | Inherits CLI settings; optional `sandbox` flag adds `--sandbox` for new threads |
 | Profile, proxy, and compaction env passthrough | Declares `env.passthrough` for `BB_ANTIGRAVITY_GEMINI_DIR`, `BB_ANTIGRAVITY_APP_DATA_DIR`, `BB_AGY_ACP_PROXY`, and `AGY_CLI_AUTO_COMPACT_OVERRIDE` (`agy 1.5.15+`), forwards profile flags to `agy acp`, and persists hashed profile bindings across restarts to reject profile drift before spawning `agy` |
 | Auth-aware CLI health, install, and update | Implements `provider/health` (offline version + zero-turn `/usage` auth check guiding to `agy acp --login`), `provider/installation/status` (dynamic latest-version check via `install.sh` platform manifest when `checkUpdates: true`), and `provider/installation/run` (`Install` + `agy update`, minimum `1.5.0`) |
 | Native skills in BB picker | Workspace `.agents/skills` (ancestors) and `.agent/skills`; user `.gemini/antigravity-cli/skills`, `.gemini/skills`, `.gemini/config/skills`, and `.agents/skills` (lowest-precedence cross-agent fallback). CLI-internal builtin skills stay internal to `agy`. |
 | Tip fork | Supported (`fork: "tip"`) through the ACP proxy (`VACUUM INTO` + ID swap + `brain/` copy), with automatic pass-through if `agy` advertises native `session/fork` |
 | Manual and automatic compaction | Manual `/compact` (`agy 1.5.14+`) verifies a new transcript checkpoint. A regular turn clears a pending manual request that never opened a compaction card. If the transcript shrinks, automatic tracking starts from the new end. |
-| Subscription quota/usage | `agy -p "/usage" --output-format json` supplies quota data to BB. Each model group displays 5-hour quotas before 7-day quotas. A transient host or provider lookup error reports usage unavailable and preserves the last observation. |
+| Subscription quota/usage | `agy -p "/usage" --output-format json` supplies quota data to BB. Each model group displays 5-hour quotas before 7-day quotas. `GEMINI_API_KEY` setups report an explicit no-subscription-quota message, and transient host or provider lookup errors report usage unavailable while preserving the last observation. |
 | Quota exhaustion retries | A turn that ends on agy's "⚠ … quota reached … Resets in …" notice fails as a rate limit with a blocked `Antigravity quota` window at the reported reset, so BB's Provider Retry schedules "Please continue." after the window opens when the reset is within its `maximumWait` (6 hours by default). A notice without a reset time still fails the turn but is not retried automatically. The next normal turn reports the window as allowed again. |
 | Session rewind / message edit | Disabled: `agy acp` does not expose `session/rewind` |
 | Native `ask_question` UI | `agy 1.5.18+` sends questions as ACP forms. BB displays choices and free text. The proxy removes the CLI's fixed preamble and preserves custom messages. |

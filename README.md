@@ -28,7 +28,7 @@
 
 **Antigravity Provider +** (`antigravity-plus`) runs on your existing [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli) (`agy`) subscription and login, adding native BB workflow controls and built-in quota tracking beyond a manual ACP setup. No extra API keys or custom ACP JSON required.
 
-Verified on macOS (`agy 1.5.18`, BB Desktop), Linux (`agy 1.5.14`), and Windows (`agy 1.5.1+`). Installs side by side under `antigravity-plus` without touching existing Antigravity threads.
+Verified on macOS (`agy 1.5.20`, BB Desktop), Linux (`agy 1.5.14`), and Windows (`agy 1.5.1+`). Installs side by side under `antigravity-plus` without touching existing Antigravity threads.
 
 ## Quick install
 
@@ -74,12 +74,13 @@ Requires BB `0.50+`, Node.js `22+`, and Antigravity CLI `1.5.0+` (`1.5.4+` for A
 | **Thread forking** | ❌ Unavailable | ✅ Fork at latest message (native pass-through when CLI adds it) |
 | **Manual and auto `/compact`** | ❌ Unavailable | ✅ Native `/compact` plus **Compacted context** timeline cards |
 | **Per-model reasoning** | ⚠️ Coarse subset | ✅ Full model ladder (including `xhigh` and `max` where supported) |
-| **Work modes** | ⚠️ Raw ACP modes | ✅ BB's `/plan` action and permission picker |
+| **Work modes and BB tools** | ⚠️ Raw ACP modes, prompts on every BB tool | ✅ BB's `/plan` action, native Auto, and prompt-free `bb-bridge` tools |
+| **Account switching** | ❌ Loaded workers keep old login | ✅ Automatic worker and quota reload on `agy acp --login` without losing history |
 | **Command cards and safety** | ⚠️ Raw shell strings, no escape guard | ✅ Plain-English summaries, **Outside of sandbox** badges, sandbox-only auto-approve |
 | **Live `/swarm` board** | ❌ Terminal-only `alt+s` hint | ✅ Native **Swarm** panel tab, composer pill, and readable swarm cards |
 | **Background tasks and skills** | ❌ Silent until done | ✅ Live background banners across restarts, BB subagent option, user and workspace skills |
 | **CLI install and updates** | ❌ Manual CLI management | ✅ Zero-token sign-in check, **Settings -> Updates**, and one-click Install / Update |
-| **Session isolation** | ⚠️ Shared CLI worker | ✅ One worker per thread, custom profiles, macOS BB Desktop fix |
+| **Session isolation** | ⚠️ Shared CLI worker | ✅ One worker per thread, custom profiles, plugin-reload survival, macOS BB Desktop fix |
 
 ## What you get
 

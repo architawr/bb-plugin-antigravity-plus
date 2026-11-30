@@ -13,7 +13,7 @@ import { hostContract } from "./swarm-contract.ts";
 import { readAntigravityProviderUsage } from "./usage.ts";
 import { createQuotaLimitTracker } from "./quota-limit.ts";
 import { AGY_LOGIN_COMMAND, MINIMUM_SUPPORTED_AGY_VERSION, planAntigravityInstallationRun, readAntigravityHealth, readAntigravityInstallationStatus } from "./maintenance.ts";
-import { resolveAntigravityCommand, resolveAntigravityLaunchProfile, resolveAntigravityLaunchSpec, resolveAntigravityProfileArgs } from "./cli.ts";
+import { ensureStableProxyHostFile, resolveAntigravityCommand, resolveAntigravityLaunchProfile, resolveAntigravityLaunchSpec, resolveAntigravityProfileArgs } from "./cli.ts";
 import { AGY_ACP_PROXY_FLAG, createSessionInstructionsCoordinator, runAgyAcpProxy } from "./acp-proxy.ts";
 import { resolveAgyAppDataDir } from "./agy-fork.ts";
 import { readAgyAuthStateStamp } from "./auth-state.ts";
@@ -480,9 +480,13 @@ function disposeTracker() {
 export const experimental_providerBridge = {
   ...experimental_acpProviderBridge,
   start(context?: { dataDir?: string }) {
-    if (typeof context?.dataDir === "string") {
-      proxyStateDir = join(context.dataDir, "acp-proxy", "instructions");
-      proxyHostCacheDir = join(context.dataDir, "acp-proxy", "host");
+    const rawDataDir = typeof context?.dataDir === "string" ? context.dataDir.trim() : "";
+    if (rawDataDir.length > 0) {
+      const resolvedDataDir = resolve(rawDataDir);
+      proxyStateDir = join(resolvedDataDir, "acp-proxy", "instructions");
+      proxyHostCacheDir = join(resolvedDataDir, "acp-proxy", "host");
+      // Eagerly copy this bridge's host bundle so a reload before the first thread/start never strands it.
+      ensureStableProxyHostFile(hostFile, proxyHostCacheDir);
     }
     ensureStdoutFilter();
   },

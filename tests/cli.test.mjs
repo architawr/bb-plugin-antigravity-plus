@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, rmSync, utimesSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync, rmSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { resolveAntigravityCommand, resolveAntigravityLaunchSpec } from '../cli.ts';
@@ -223,7 +223,7 @@ test('a launch command captured at session start still runs after BB prunes the 
   }
 });
 
-test('the stable proxy copy tracks its artifact, is private, and old copies are pruned', { skip: process.platform === 'win32' }, () => {
+test('the stable proxy copy tracks its artifact, replaces symlinks, keeps fresh empty dirs, and prunes old copies', () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-stable-host-'));
   try {
     const digest = 'd'.repeat(64);
@@ -236,27 +236,54 @@ test('the stable proxy copy tracks its artifact, is private, and old copies are 
     const copy = launchProxyArgs(proxy).args[0];
     assert.equal(copy, join(hostCacheDir, digest, 'host.mjs'));
     assert.equal(readFileSync(copy, 'utf8'), '// build d');
-    assert.equal(statMode(copy), 0o600);
+    if (process.platform !== 'win32') assert.equal(statMode(copy), 0o600);
 
     // A copy that no longer matches its artifact is replaced, never launched.
     writeFileSync(copy, '// altered');
     assert.equal(readFileSync(launchProxyArgs(proxy).args[0], 'utf8'), '// build d');
 
-    // Copies of other builds are kept while recent and removed once unused for two weeks.
+    // A symlink in place of the cached copy must be replaced with an owned regular file (POSIX).
+    if (process.platform !== 'win32') {
+      rmSync(copy, { force: true });
+      symlinkSync(hostFile, copy);
+      assert.equal(lstatSync(copy).isSymbolicLink(), true);
+      const replaced = launchProxyArgs(proxy).args[0];
+      assert.equal(lstatSync(replaced).isSymbolicLink(), false);
+      assert.equal(lstatSync(replaced).isFile(), true);
+      assert.equal(statMode(replaced), 0o600);
+    }
+
+    // Copies of other builds are kept while recent (including fresh empty dirs racing concurrent installs)
+    // and removed once unused for two weeks.
     const recent = join(hostCacheDir, 'a'.repeat(64));
     const old = join(hostCacheDir, 'b'.repeat(64));
+    const emptyFresh = join(hostCacheDir, 'c'.repeat(64));
     const unrelated = join(hostCacheDir, 'keep-me');
     for (const dir of [recent, old, unrelated]) {
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, 'host.mjs'), '// other');
     }
+    mkdirSync(emptyFresh, { recursive: true });
     const longAgo = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000);
     utimesSync(join(old, 'host.mjs'), longAgo, longAgo);
     const nextDigest = 'f'.repeat(64);
     mkdirSync(join(root, 'artifacts', nextDigest), { recursive: true });
     writeFileSync(join(root, 'artifacts', nextDigest, 'host.mjs'), '// build f');
     launchProxyArgs({ ...proxy, hostFile: join(root, 'artifacts', nextDigest, 'host.mjs') });
-    assert.deepEqual(readdirSync(hostCacheDir).sort(), ['a'.repeat(64), digest, nextDigest, 'keep-me'].sort());
+    assert.deepEqual(
+      readdirSync(hostCacheDir).sort(),
+      ['a'.repeat(64), 'c'.repeat(64), digest, nextDigest, 'keep-me'].sort(),
+    );
+
+    // Unwritable hostCacheDir falls back cleanly to launching the artifact file while staying wrapped.
+    if (process.platform !== 'win32') {
+      const blockedCache = join(root, 'blocked-cache');
+      writeFileSync(blockedCache, 'not a dir');
+      const fallback = launchProxyArgs({ hostFile, stateDir: '/tmp/state', hostCacheDir: blockedCache });
+      assert.equal(fallback.command, process.execPath);
+      assert.equal(fallback.args[0], hostFile);
+      assert.equal(fallback.args[1], '--agy-acp-proxy');
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

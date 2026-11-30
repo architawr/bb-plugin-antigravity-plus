@@ -61,8 +61,8 @@
  *   (it has no `acp` subcommand) the proxy's "run agy update" explanation leads the error bb shows.
  */
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { forkAgyConversation, resolveAgyAppDataDir, type SqliteDatabaseClass } from "./agy-fork.ts";
 import { BB_ANTIGRAVITY_AUTH_STATE_ENV, readAgyAuthStateStamp } from "./auth-state.ts";
@@ -1047,11 +1047,27 @@ async function loadSqlite(): Promise<SqliteDatabaseClass | undefined> {
 
 const MCP_SESSION_METHODS = new Set(["session/new", "session/load", "session/resume", "session/fork"]);
 const HOST_ARTIFACT_DIGEST_RE = /^[a-f0-9]{64}$/u;
+const PROXY_HOST_TOUCH_MS = 24 * 60 * 60 * 1000;
+
+function touchProxyHostCopy(ownFile: string | undefined): void {
+  if (!ownFile || !HOST_ARTIFACT_DIGEST_RE.test(basename(dirname(ownFile)))) return;
+  try {
+    const st = lstatSync(ownFile);
+    if (!st.isFile()) return;
+    if (Date.now() - st.mtimeMs > PROXY_HOST_TOUCH_MS) {
+      const now = new Date();
+      utimesSync(ownFile, now, now);
+    }
+  } catch {
+    // Retention refresh is best effort.
+  }
+}
 
 /**
  * BB's bridge starts its MCP server from the plugin artifact path it was loaded from, which BB deletes on
- * plugin reload. When a session request names that deleted file and this proxy runs the same build from the
- * plugin's own copy, point the server at the copy so a restarted session keeps its BB tools.
+ * plugin reload. When a session request names that deleted file on BB's `bb-bridge` server and this proxy
+ * runs the same build from the plugin's own copy, point the server at the copy so a restarted session keeps
+ * its BB tools.
  */
 export function repointBridgeMcpServers(
   line: string,
@@ -1060,17 +1076,19 @@ export function repointBridgeMcpServers(
 ): string {
   if (!ownFile || !line.includes('"mcpServers"')) return line;
   const digest = basename(dirname(ownFile));
-  if (!HOST_ARTIFACT_DIGEST_RE.test(digest)) return line;
+  if (!HOST_ARTIFACT_DIGEST_RE.test(digest) || !exists(ownFile)) return line;
   const message = parse(line);
   const servers = message?.params?.mcpServers;
   if (!message || !MCP_SESSION_METHODS.has(message.method) || !Array.isArray(servers)) return line;
   let changed = false;
   for (const server of servers) {
-    if (!server || typeof server !== "object" || !Array.isArray(server.args)) continue;
+    if (!server || typeof server !== "object" || server.name !== BB_BRIDGE_MCP_SERVER || !Array.isArray(server.args)) {
+      continue;
+    }
     server.args = server.args.map((arg: unknown) => {
       if (
-        typeof arg !== "string" || arg === ownFile || basename(arg) !== basename(ownFile) ||
-        basename(dirname(arg)) !== digest || exists(arg)
+        typeof arg !== "string" || arg === ownFile || !isAbsolute(arg) ||
+        basename(arg) !== basename(ownFile) || basename(dirname(arg)) !== digest || exists(arg)
       ) return arg;
       changed = true;
       return ownFile;
@@ -1088,6 +1106,7 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
     process.exit(64);
   }
   const disabled = process.env[AGY_ACP_PROXY_SWITCH_ENV] === "0";
+  if (!disabled) touchProxyHostCopy(process.argv[1]);
   const Database = disabled ? undefined : await loadSqlite();
   if (!Database && !disabled) log("node:sqlite is unavailable in this Node.js; session/fork is not offered");
   const appDataDir = resolveAgyAppDataDir(args);
@@ -1109,7 +1128,10 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
   const holdTimer = setTimeout(releaseStderr, STDERR_HOLD_MS);
   holdTimer.unref();
   child.stderr.on("data", (chunk: Buffer) => (held ? held.push(chunk) : process.stderr.write(chunk)));
-  const toAgent = (line: string) => { child.stdin.write(`${line}\n`); };
+  const toAgent = (line: string) => {
+    const out = disabled ? line : repointBridgeMcpServers(line, process.argv[1]);
+    child.stdin.write(`${out}\n`);
+  };
   const toClient = (line: string) => { process.stdout.write(`${line}\n`); };
   const proxy = disabled ? { fromClient: toAgent, fromAgent: toClient } : new AgyAcpProxy({
     toAgent,
@@ -1121,7 +1143,7 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
     log,
   });
   createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line => {
-    proxy.fromClient(repointBridgeMcpServers(line, process.argv[1]));
+    proxy.fromClient(line);
   });
   createInterface({ input: child.stdout, crlfDelay: Infinity }).on("line", line => {
     if (!answered) {
