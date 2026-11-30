@@ -93,4 +93,3 @@ try {
   await closed;
   await rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }
-
