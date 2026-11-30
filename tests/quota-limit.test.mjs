@@ -18,6 +18,7 @@ test('parseQuotaNotice reads agy quota notices and their reset time', () => {
   for (const text of [
     'Quota for Gemini is at 98%, it resets in 2h. Continuing.',
     '⚠ The build failed.',
+    '⚠ Quota check passed.',
     `⚠ quota ${'x'.repeat(700)}`,
     '',
   ]) {

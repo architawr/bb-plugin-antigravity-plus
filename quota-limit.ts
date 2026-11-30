@@ -36,6 +36,7 @@ const QUOTA_WINDOW_LABEL = "Antigravity quota";
 /** agy's notices are one or two lines; anything longer is the agent talking. */
 const MAX_NOTICE_LENGTH = 600;
 const NOTICE_PATTERN = /^⚠️?\s*[^\n]*\bquota\b/i;
+const QUOTA_EXHAUSTION_PATTERN = /\b(?:reached|exceeded|exhausted|limit|depleted|out\s+of\s+quota|ran\s+out)\b/i;
 const RESETS_IN_PATTERN = /\bresets?\s+in\s+((?:\d+\s*(?:d|h|m|s)\s*)+)/i;
 const DURATION_PART_PATTERN = /(\d+)\s*(d|h|m|s)/gi;
 const UNIT_MS: Record<string, number> = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1_000 };
@@ -48,7 +49,12 @@ export interface QuotaNotice {
 /** agy's quota notice in an assistant message, or null when the message is anything else. */
 export function parseQuotaNotice(text: string, nowMs: number): QuotaNotice | null {
   const message = text.trim();
-  if (message.length === 0 || message.length > MAX_NOTICE_LENGTH || !NOTICE_PATTERN.test(message)) {
+  if (
+    message.length === 0 ||
+    message.length > MAX_NOTICE_LENGTH ||
+    !NOTICE_PATTERN.test(message) ||
+    !QUOTA_EXHAUSTION_PATTERN.test(message)
+  ) {
     return null;
   }
   const resetsIn = RESETS_IN_PATTERN.exec(message)?.[1];

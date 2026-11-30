@@ -385,11 +385,11 @@ function walkRuntimeModule(mod) {
 for (const entryMod of ["server.ts", "host.ts", "app.tsx"]) {
   walkRuntimeModule(entryMod);
 }
-// Security boundary fitness check: auth-state.ts and auth-reload.ts must never read file contents,
+// Security boundary fitness check: pure auth and quota modules must never read file contents,
 // spawn subprocesses, or touch OS keychains.
 const FORBIDDEN_AUTH_IMPORT_RE = /from\s+["'](?:node:)?child_process["']|["'](?:\/usr\/bin\/)?security["']/;
 const FORBIDDEN_AUTH_CALL_RE = /\b(readFileSync|readFile|openSync|createReadStream|execFile|execFileSync|execSync|spawn|spawnSync)\s*\(/;
-for (const authMod of ["auth-state.ts", "auth-reload.ts"]) {
+for (const authMod of ["auth-state.ts", "auth-reload.ts", "quota-limit.ts"]) {
   const srcNoComments = readUtf8(authMod).replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "");
   const forbidden = srcNoComments.match(FORBIDDEN_AUTH_IMPORT_RE) ?? srcNoComments.match(FORBIDDEN_AUTH_CALL_RE);
   if (forbidden) {
