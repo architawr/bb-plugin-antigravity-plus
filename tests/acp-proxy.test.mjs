@@ -18,6 +18,7 @@ import {
   extractSystemInstructions,
   isAgyVersionTooOld,
   parseAgyVersion,
+  repointBridgeMcpServers,
   withSystemPrompt,
 } from '../acp-proxy.ts';
 import { resolveAntigravityLaunchSpec } from '../cli.ts';
@@ -1463,4 +1464,34 @@ test('coordinator guards undefined-to-defined stamp transitions, keeps empty ste
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('a restarted session reaches BB tools through the running proxy build when its artifact path was pruned', () => {
+  const digest = 'd'.repeat(64);
+  const pruned = `/bb/plugin-host-artifacts/antigravity-plus/${digest}/host.mjs`;
+  const own = `/bb/plugin-data/acp-proxy/host/${digest}/host.mjs`;
+  const otherBuild = `/bb/plugin-host-artifacts/antigravity-plus/${'e'.repeat(64)}/host.mjs`;
+  const request = args => line({
+    id: 1,
+    method: 'session/load',
+    params: { sessionId: 's', cwd: '/w', mcpServers: [
+      { name: 'bb-bridge', command: '/bb/bb', args, env: [] },
+      { name: 'other', command: 'node', args: ['/elsewhere/host.mjs'], env: [] },
+    ] },
+  });
+  const missing = () => false;
+
+  const rewritten = JSON.parse(repointBridgeMcpServers(request(['--use-system-ca', pruned, '--mcp-stdio']), own, missing));
+  assert.deepEqual(rewritten.params.mcpServers[0].args, ['--use-system-ca', own, '--mcp-stdio']);
+  assert.deepEqual(rewritten.params.mcpServers[1].args, ['/elsewhere/host.mjs']);
+
+  // Left alone: the artifact still exists, the path is another build, or the request carries no servers.
+  const present = request(['--use-system-ca', pruned, '--mcp-stdio']);
+  assert.equal(repointBridgeMcpServers(present, own, () => true), present);
+  const other = request([otherBuild, '--mcp-stdio']);
+  assert.equal(repointBridgeMcpServers(other, own, missing), other);
+  const prompt = line({ id: 2, method: 'session/prompt', params: { sessionId: 's', prompt: [{ type: 'text', text: `"mcpServers" ${pruned}` }] } });
+  assert.equal(repointBridgeMcpServers(prompt, own, missing), prompt);
+  assert.equal(repointBridgeMcpServers('not json "mcpServers"', own, missing), 'not json "mcpServers"');
+  assert.equal(repointBridgeMcpServers(present, '/plugin/host.mjs', missing), present);
 });
