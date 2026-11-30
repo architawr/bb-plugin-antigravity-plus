@@ -4,7 +4,7 @@ Verified against Antigravity CLI 1.5.20 on macOS (BB Desktop), 1.5.14 on Linux, 
 
 | Feature | Current integration |
 | --- | --- |
-| Streaming, tools, approvals | The host forwards the original JSONL line if a transform throws. The proxy translates executor-busy prompt errors so the shared bridge can retry. |
+| Streaming, tools, approvals | Inbound host throws roll back pending admission, auth state, and per-thread policy, returning a JSON-RPC `-32000` error instead of forwarding an unguarded request. Guarded ACP proxy client methods and `requireRestore` sessions also fail closed with `-32000`. The proxy translates executor-busy prompt errors so the shared bridge can retry. |
 | Native Swarm board tab and pill | The `Swarm` tab and composer pill show the active swarm. The read-only host RPC uses the session's recorded app data directory and falls back to the host profile when the binding lacks a path. |
 | Swarm timeline cards | Clean tool cards for `swarm` (`title`, `add`, `kill`, `status`, `models`, `model`), `post_message`, `read_board`, and `swarm_wait` |
 | Account switch reload | Automatically detects `agy acp --login` switches per profile via non-secret `<appDataDir>/cache/acp-auth-state.json` `stat` metadata (`BB_ANTIGRAVITY_AUTH_STATE` plus read-only `readAuthStateStamp` host RPC), and also supports manual `bb antigravity-plus reload-auth` (`--host`, `BB_ANTIGRAVITY_AUTH_EPOCH`). Both paths invalidate usage caches, rebuild loaded `agy acp` workers on the next turn without interrupting in-flight turns or steers, and refuse empty-session fallback if restore fails. |

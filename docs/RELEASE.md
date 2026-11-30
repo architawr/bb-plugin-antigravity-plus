@@ -9,7 +9,8 @@ This document defines the repeatable validation, release, and marketplace update
 1. **Typecheck, tests, and release gate:**
    - `npm ci --ignore-scripts`
    - `npm run check` (`tsc --noEmit`)
-   - `npm test` uses an isolated `HOME` at `$RUNNER_TEMP/antigravity-test-home.*`. CI fails if the tests create `.bb` there.
+   - `npm test` runs with `BB_ANTIGRAVITY_TASK_STATE_DIR` unset and an isolated `HOME` and `USERPROFILE` at `$RUNNER_TEMP/antigravity-test-home.*`. CI fails if the tests create `.bb` there.
+   - Committed-change whitespace check (`git diff --check <base>..HEAD` on PRs, `git show --check --format="" HEAD` on pushes).
    - `npm run check:release` (`scripts/check-release.mjs`), which enforces:
      - The SDK's `validatePluginProviderDeclaration` and `registerSettingDescriptors` accept the runtime provider declaration and settings.
      - Runtime setting keys in `server.ts` match `README.md`, `SECURITY.md`, and `skills/antigravity-plus/SKILL.md`, with no retired setting names left behind.
@@ -17,6 +18,8 @@ This document defines the repeatable validation, release, and marketplace update
      - `PLUGIN_OVERVIEW.md` leads with an outcome paragraph (no leading `#`/`##` heading), stays at or under 2,800 characters (hard marketplace max 4,000), has no `# ` H1 title, no raw HTML, no tables, no images, HTTPS links only, zero em dashes, and zero banned marketplace buzzwords. `package.json` `bb.description` stays at or under 140 characters.
      - Every screenshot in `package.json` `bbMarketplace.screenshots` exists in `assets/screenshots/`, is embedded in `README.md`, is at most 2 MiB, and is at least 1200 px wide (with no unreferenced leftover screenshots).
      - Zero local home paths (`/Users/...`, `/home/...`), personal email addresses, or stale upstream references in tracked files.
+     - Runtime modules import cleanly in a fresh Node process without creating `.bb` in an isolated home or leaving active timers or handles.
+     - Plugin `.ts` and `.tsx` runtime files contain no shell-enabled subprocess calls (`shell: true`, `exec`/`execSync`, or shell `-c`/`/c` flags), and `dist/` stays untracked in Git.
      - `npm pack --dry-run --ignore-scripts` contains all required entrypoints and excludes `.map`, `.env`, and scratch files.
    - `npm audit --audit-level=low`
    - `npm pack --dry-run --ignore-scripts`
@@ -36,7 +39,7 @@ Run these steps on a machine with BB. The live checks also require a signed-in `
    ```sh
    bb plugin types --check .
    npm run check
-   ISO_HOME=$(mktemp -d) && env -u BB_ANTIGRAVITY_TASK_STATE_DIR HOME="$ISO_HOME" npm test && test ! -e "$ISO_HOME/.bb" && find "$ISO_HOME" -depth -delete
+   ISO_HOME=$(mktemp -d) && env -u BB_ANTIGRAVITY_TASK_STATE_DIR HOME="$ISO_HOME" USERPROFILE="$ISO_HOME" npm test && test ! -e "$ISO_HOME/.bb" && find "$ISO_HOME" -depth -delete
    npm run build
    npm run check:release
    npm run smoke -- --modes --usage
