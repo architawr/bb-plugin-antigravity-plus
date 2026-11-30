@@ -85,6 +85,14 @@ export function emptySwarmBoardSnapshot(providerThreadId: string | null = null):
   };
 }
 
+export const authStateStampSchema = z
+  .object({
+    stamp: z.string().min(1).nullable(),
+  })
+  .strict();
+
+export type AuthStateStamp = z.infer<typeof authStateStampSchema>;
+
 export const swarmHostContract = {
   readSwarmBoard: {
     experimental_retryable: true,
@@ -94,6 +102,15 @@ export const swarmHostContract = {
       })
       .strict(),
     output: swarmBoardSnapshotSchema,
+  },
+} as const satisfies PluginRpcContract;
+
+export const hostContract = {
+  ...swarmHostContract,
+  readAuthStateStamp: {
+    experimental_retryable: true,
+    input: z.object({}).strict(),
+    output: authStateStampSchema,
   },
 } as const satisfies PluginRpcContract;
 

@@ -9,12 +9,14 @@ import { mapPromptMode } from "./prompt-mode.ts";
 import { createProfileBindings } from "./profile-bindings.ts";
 import { interceptSubagentApprovalMessage, isSubagentApprovalForDisabledThread, transformSubagentRequest } from "./subagents.ts";
 import { readSwarmBoard } from "./swarm-board.ts";
-import { swarmHostContract } from "./swarm-contract.ts";
+import { hostContract } from "./swarm-contract.ts";
 import { readAntigravityProviderUsage } from "./usage.ts";
 import { createQuotaLimitTracker } from "./quota-limit.ts";
 import { AGY_LOGIN_COMMAND, MINIMUM_SUPPORTED_AGY_VERSION, planAntigravityInstallationRun, readAntigravityHealth, readAntigravityInstallationStatus } from "./maintenance.ts";
-import { resolveAntigravityCommand, resolveAntigravityLaunchSpec } from "./cli.ts";
+import { resolveAntigravityCommand, resolveAntigravityLaunchProfile, resolveAntigravityLaunchSpec, resolveAntigravityProfileArgs } from "./cli.ts";
 import { AGY_ACP_PROXY_FLAG, createSessionInstructionsCoordinator, runAgyAcpProxy } from "./acp-proxy.ts";
+import { resolveAgyAppDataDir } from "./agy-fork.ts";
+import { readAgyAuthStateStamp } from "./auth-state.ts";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -37,7 +39,9 @@ function getQuotaLimits() {
 }
 
 function getSessionInstructions() {
-  return sessionInstructions ??= createSessionInstructionsCoordinator();
+  return sessionInstructions ??= createSessionInstructionsCoordinator({
+    resolveAppDataDir: request => resolveAntigravityLaunchProfile(request).appDataDir,
+  });
 }
 
 function getAutoCompactionTracker() {
@@ -617,10 +621,13 @@ export const experimental_providerBridge = {
 };
 
 export default experimental_defineHostEntry({
-  contract: swarmHostContract,
+  contract: hostContract,
   handlers: {
     readSwarmBoard: ({ providerThreadId }) => readSwarmBoard(providerThreadId, {
       appDataDir: getProfileBindings().getAppDataDir(providerThreadId.trim()),
+    }),
+    readAuthStateStamp: () => ({
+      stamp: readAgyAuthStateStamp(resolveAgyAppDataDir(resolveAntigravityProfileArgs(process.env))) ?? null,
     }),
   },
 });

@@ -87,7 +87,7 @@ Requires BB `0.50+`, Node.js `22+`, and Antigravity CLI `1.5.0+` (`1.5.4+` for A
 
 - **Instructions that survive reloads and stay current.** Moves BB's `<system_instructions>` block into Antigravity's native system prompt channel (`_meta.antigravity.systemPrompt.append`) and refreshes current BB instructions and skills on every `thread/resume` and `thread/fork` (including older pre-proxy threads).
 - **Built-in 5-hour and 7-day quota tracking.** Reports `Gemini` and `Claude/GPT` usage windows and reset times directly in BB's Usage dashboard through `provider/usage` and `provider-usage.v1`.
-- **Switch Google accounts without losing thread history.** After running `/logout` in `agy` and `agy acp --login` with another Google account in the same profile, run `bb antigravity-plus reload-auth` (optionally `--host <id-or-name>`, inspect with `bb antigravity-plus status`). It invalidates the usage cache with generation-safe refresh and advances a unique non-secret `BB_ANTIGRAVITY_AUTH_EPOCH` marker so already-loaded `agy acp` workers automatically rebuild and restore existing conversations on their next turn without interrupting in-flight turns or steers, refusing to fall back to an empty session if restore fails.
+- **Switch Google accounts without losing thread history.** After running `/logout` in `agy` and `agy acp --login` with another Google account in the same profile, the host automatically detects the `<appDataDir>/cache/acp-auth-state.json` metadata change (via `stat` only, without reading contents or credentials), invalidates the usage cache, and rebuilds already-loaded `agy acp` workers on their next turn while restoring existing conversations and pinning in-flight turns and steers. Restore failures refuse empty-session fallback. For non-ACP sign-ins or manual reloads, run `bb antigravity-plus reload-auth` (optionally `--host <id-or-name>`, inspect with `bb antigravity-plus status`).
 - **Automatic retry when a quota runs out.** When `agy` ends a turn with its "⚠ … quota reached … Resets in 2h53m16s" notice, the thread fails as a rate limit with that reset time instead of finishing quietly, so BB's Provider Retry queues "Please continue." shortly after the window opens (when the reset is within its `maximumWait`, 6 hours by default).
 
 ### Live `/swarm` board inside BB
@@ -130,7 +130,7 @@ agy acp --help
 agy acp --login
 ```
 
-The plugin checks `PATH` first, then the default CLI location (`~/.local/bin/agy` on macOS and Linux, `%LOCALAPPDATA%\agy\bin\agy.exe` on Windows). Remote agent hosts need their own `agy` install and login.
+The plugin checks `PATH` first, then the default CLI location (`~/.local/bin/agy` on macOS and Linux, `%LOCALAPPDATA%\agy\bin\agy.exe` on Windows). If `agy` is already signed in through interactive terminal login, threads work immediately without signing in again. When signing in fresh or switching Google accounts later, use `agy acp --login` so active BB workers and usage quotas refresh automatically (or run `bb antigravity-plus reload-auth` if you switched accounts through interactive `/login`). Remote agent hosts need their own `agy` install and login.
 
 ### 2. Install the plugin
 
@@ -182,13 +182,14 @@ See [docs/FEATURES.md](docs/FEATURES.md) for the complete capability table.
 - **Interactive `ask_question` cards** require `agy 1.5.18+`. BB shows choices and a free-text field in the thread and returns your answer to Antigravity.
 - **Swarm worker permissions in Accept edits mode.** Workers run inside the thread's active workspace. If a worker tries to read or write files outside the workspace in Accept edits mode, its approval prompt cannot route through the coordinator's ACP channel and will time out after 60 seconds. Keep worker targets inside the workspace or run the thread in Full access mode.
 - **Service tiers and native thread archive or rename sync** are unavailable.
-- **Side-by-side coexistence.** Registers under `antigravity-plus` with its own dialect ID and state directory (`~/.bb/plugin-data/bb-plugin-antigravity-plus`), so it does not collide with other Antigravity plugins.
+- **Side-by-side coexistence.** Registers under `antigravity-plus` with its own dialect ID and state directory (`~/.bb/plugin-data/bb-plugin-antigravity-plus`), so it does not collide with other Antigravity plugins. If you previously enabled another plugin that wrote global `PreToolUse` entries into `~/.gemini/config/hooks.json` (for example `antigravity-pool`), remove those entries so they do not intercept tool calls in `antigravity-plus` threads.
 
 | Problem | What to check |
 | :--- | :--- |
 | `agy` is missing or older than `1.5.0` | Click **Install** or **Update** in BB's provider panel, or run `agy update` on the host. |
 | Sign-in missing or expired | Run `agy acp --login` on the agent host, then retry. |
 | A quota notice did not schedule a retry | Run `bb provider-retry explain <thread-id>`. Provider Retry skips resets beyond its `maximumWait` setting (6 hours by default) and notices without a reset time. |
+| Switched accounts via interactive `/login` | Run `bb antigravity-plus reload-auth` (or re-run `agy acp --login`) so loaded workers and usage caches pick up the new account. |
 | Need to isolate proxy behavior | Set `BB_AGY_ACP_PROXY=0` to connect directly to `agy acp` and compare. |
 
 <details>
@@ -198,7 +199,7 @@ See [docs/FEATURES.md](docs/FEATURES.md) for the complete capability table.
 
 ```text
 BB thread -> Antigravity Provider + host -> BB shared ACP bridge -> ACP proxy -> agy acp
-                                         \-> Host RPC (readSwarmBoard) -> Swarm panel tab & composer pill
+                                         \-> Host RPCs (readSwarmBoard, readAuthStateStamp) -> Swarm tab & usage cache
 ```
 
 The ACP proxy runs inside the plugin's host module. It prunes stored instructions only for deleted conversations in the active app data directory. Set `BB_AGY_ACP_PROXY=0` in the host environment (`bb machine env`) to connect directly to `agy acp` for troubleshooting. The proxy provides native system prompts, tip forking, `/compact` failure detection, and busy-prompt retries.

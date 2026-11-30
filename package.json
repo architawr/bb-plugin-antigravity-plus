@@ -28,6 +28,7 @@
     "app.tsx",
     "cli.ts",
     "auth-reload.ts",
+    "auth-state.ts",
     "auto-compaction.ts",
     "profile-bindings.ts",
     "background-tasks.ts",

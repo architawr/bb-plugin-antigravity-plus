@@ -208,6 +208,22 @@ test('handles missing executable, unauthenticated, expired, and malformed usage 
   });
   assert.deepEqual(expired, { supported: true, usage: { status: 'expired' } });
 
+  const apiKey = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    execFile: async () => {
+      throw Object.assign(new Error('Using GEMINI_API_KEY; no account quota available'), { stdout: '', stderr: '' });
+    },
+  });
+  assert.deepEqual(apiKey, {
+    supported: true,
+    usage: {
+      status: 'error',
+      message: 'GEMINI_API_KEY sign-in has no Antigravity subscription quota.',
+      planLabel: 'GEMINI_API_KEY',
+      accountEmail: null,
+    },
+  });
+
   const malformed = normalizeAntigravityUsageOutput('not json');
   assert.equal(malformed.supported, true);
   assert.equal(malformed.usage.status, 'error');

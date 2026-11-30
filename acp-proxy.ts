@@ -65,6 +65,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, s
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { forkAgyConversation, resolveAgyAppDataDir, type SqliteDatabaseClass } from "./agy-fork.ts";
+import { BB_ANTIGRAVITY_AUTH_STATE_ENV, readAgyAuthStateStamp } from "./auth-state.ts";
 
 export const AGY_ACP_PROXY_FLAG = "--agy-acp-proxy";
 export const AGY_ACP_PROXY_STATE_DIR_ENV = "BB_AGY_ACP_PROXY_STATE_DIR";
@@ -261,11 +262,57 @@ export function isAgyAcpProxyDisabledForRequest(request: unknown): boolean {
 }
 
 const AUTH_EPOCH_ENV_KEY = "BB_ANTIGRAVITY_AUTH_EPOCH";
+const MAX_TRACKED_AUTH_THREADS = 512;
 
 function readAuthEpochMarker(envVars: unknown): string | undefined {
   if (!envVars || typeof envVars !== "object" || Array.isArray(envVars)) return undefined;
   const value = (envVars as Record<string, unknown>)[AUTH_EPOCH_ENV_KEY];
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function hasNonEmptyCallerEnv(envVars: unknown): envVars is Record<string, unknown> {
+  if (!envVars || typeof envVars !== "object" || Array.isArray(envVars)) return false;
+  return Object.keys(envVars).some(key => key !== BB_ANTIGRAVITY_AUTH_STATE_ENV);
+}
+
+function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, limit = MAX_TRACKED_AUTH_THREADS): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > limit) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function setEnvValue(envVars: Record<string, unknown>, key: string, value: string | undefined): void {
+  if (value === undefined) {
+    delete envVars[key];
+  } else {
+    envVars[key] = value;
+  }
+}
+
+function writeHostAuthStateEnv(
+  record: Record<string, any>,
+  hostAuthState: string | undefined,
+  canCreateEnvVars: boolean,
+): void {
+  const options = record.params?.options;
+  if (!options || typeof options !== "object" || Array.isArray(options)) return;
+  const existing = options.envVars;
+  if (existing && typeof existing === "object" && !Array.isArray(existing) && Object.keys(existing).length > 0) {
+    setEnvValue(existing as Record<string, unknown>, BB_ANTIGRAVITY_AUTH_STATE_ENV, hostAuthState);
+    return;
+  }
+  if (!canCreateEnvVars || hostAuthState === undefined) return;
+  options.envVars = { [BB_ANTIGRAVITY_AUTH_STATE_ENV]: hostAuthState };
+}
+
+function defaultResolveAppDataDir(request: unknown): string | undefined {
+  const spec = (request as Record<string, any>)?.params?.options?.providerOptions?.acpLaunchSpec;
+  const args = Array.isArray(spec?.args) ? spec.args.filter((arg: unknown): arg is string => typeof arg === "string") : [];
+  return resolveAgyAppDataDir(args);
 }
 
 function isProxyActiveForRequest(record: Record<string, any>): boolean {
@@ -287,20 +334,56 @@ export interface SessionCoordinatorError {
   message: string;
 }
 
+export interface SessionInstructionsCoordinatorOptions {
+  /** Resolves the thread's `agy` app data directory (used to stat `cache/acp-auth-state.json`). */
+  resolveAppDataDir?: (request: unknown) => string | undefined;
+  /** Optional stamp reader override for tests. Defaults to `readAgyAuthStateStamp`. */
+  readAuthStateStamp?: (appDataDir: string | undefined) => string | undefined;
+}
+
+interface LiveThreadState {
+  manualEpoch: string | undefined;
+  hostAuthState: string | undefined;
+  callerHadEnvVars: boolean;
+  proxied: boolean;
+  appDataDir: string | undefined;
+}
+
+interface ReleasedThreadBaseline {
+  hostAuthState: string;
+  appDataDir: string | undefined;
+}
+
+function syncSteerAuthEnv(envVars: unknown, live: LiveThreadState): void {
+  if (!envVars || typeof envVars !== "object" || Array.isArray(envVars)) return;
+  const envRecord = envVars as Record<string, unknown>;
+  if (hasNonEmptyCallerEnv(envRecord) || !live.callerHadEnvVars) {
+    setEnvValue(envRecord, AUTH_EPOCH_ENV_KEY, live.manualEpoch);
+    setEnvValue(envRecord, BB_ANTIGRAVITY_AUTH_STATE_ENV, live.hostAuthState);
+  } else {
+    delete envRecord[BB_ANTIGRAVITY_AUTH_STATE_ENV];
+  }
+}
+
 /**
- * Tracks BB `skills/configure` roots and the plugin-owned non-secret `BB_ANTIGRAVITY_AUTH_EPOCH`
- * marker per thread. Stages fresh instructions on `thread/resume`, `thread/fork`, and
- * auth-reload `turn/start` rebuilds (with `requireRestore: true` whenever an auth reload marker
- * is active on resume or changes on turn/start), fails closed if the restore guard cannot be
- * staged or the existing worker was launched without the proxy, advances committed auth markers
- * only after the bridge accepts the request, and pins `turn/steer` to the active turn's marker
- * so steering never reloads a worker mid-turn.
+ * Tracks BB `skills/configure` roots, manual `BB_ANTIGRAVITY_AUTH_EPOCH` markers, and
+ * host-observed `BB_ANTIGRAVITY_AUTH_STATE` metadata stamps per thread. Stages fresh
+ * instructions on `thread/resume`, `thread/fork`, and auth-reload `turn/start` rebuilds
+ * (with `requireRestore: true` whenever an auth reload marker is active or local auth state
+ * changed), fails closed if the restore guard cannot be staged or the existing worker was
+ * launched without the proxy, advances live auth state only after the bridge accepts the
+ * request, and pins `turn/steer` to the active turn's auth state so steering never reloads a
+ * worker mid-turn.
  */
-export function createSessionInstructionsCoordinator() {
+export function createSessionInstructionsCoordinator(options?: SessionInstructionsCoordinatorOptions) {
+  const resolveAppDataDir = options?.resolveAppDataDir ?? defaultResolveAppDataDir;
+  const readStamp = options?.readAuthStateStamp ?? readAgyAuthStateStamp;
   let configuredSkillRoots: ConfiguredSkillRoot[] | undefined;
-  const committedAuthEpoch = new Map<string, string | undefined>();
-  const workerProxiedByThread = new Map<string, boolean>();
-  const pendingAuthEpochByRequestId = new Map<string | number, { threadId: string; authEpoch: string | undefined }>();
+  // Unbounded for loaded workers (deleted on thread/stop and thread/discard, or replaced on a new start/resume).
+  const liveThreads = new Map<string, LiveThreadState>();
+  // Bounded baseline retained across thread/stop so released threads still detect auth changes on thread/resume.
+  const releasedThreads = new Map<string, ReleasedThreadBaseline>();
+  const pendingAuthByRequestId = new Map<string | number, { threadId: string; state: LiveThreadState }>();
 
   const stageForThread = (
     record: Record<string, any>,
@@ -343,10 +426,20 @@ export function createSessionInstructionsCoordinator() {
       const threadId = isSafeProxyStateId(params.threadId) ? params.threadId : undefined;
       if (method === "thread/stop" || method === "thread/discard") {
         if (threadId) {
-          committedAuthEpoch.delete(threadId);
-          workerProxiedByThread.delete(threadId);
-          for (const [reqId, pending] of pendingAuthEpochByRequestId) {
-            if (pending.threadId === threadId) pendingAuthEpochByRequestId.delete(reqId);
+          const live = liveThreads.get(threadId);
+          liveThreads.delete(threadId);
+          for (const [reqId, pending] of pendingAuthByRequestId) {
+            if (pending.threadId === threadId) pendingAuthByRequestId.delete(reqId);
+          }
+          if (method === "thread/stop") {
+            if (live?.hostAuthState !== undefined) {
+              setBoundedMapEntry(releasedThreads, threadId, {
+                hostAuthState: live.hostAuthState,
+                appDataDir: live.appDataDir,
+              });
+            }
+          } else {
+            releasedThreads.delete(threadId);
           }
         }
         clearPendingInstructions(stateDir, params.threadId);
@@ -355,60 +448,113 @@ export function createSessionInstructionsCoordinator() {
       if (!threadId) return undefined;
 
       const envVars = params.options?.envVars;
-      const authEpoch = readAuthEpochMarker(envVars);
+      const manualEpoch = readAuthEpochMarker(envVars);
       const reqId = typeof record.id === "string" || typeof record.id === "number" ? record.id : undefined;
 
       if (method === "thread/start") {
-        committedAuthEpoch.set(threadId, authEpoch);
-        workerProxiedByThread.set(threadId, isProxyActiveForRequest(record));
+        const callerHadEnvVars = hasNonEmptyCallerEnv(envVars);
+        const appDataDir = resolveAppDataDir(record);
+        const hostAuthState = readStamp(appDataDir);
+        writeHostAuthStateEnv(record, hostAuthState, true);
+        liveThreads.set(threadId, {
+          manualEpoch,
+          hostAuthState,
+          callerHadEnvVars,
+          proxied: isProxyActiveForRequest(record),
+          appDataDir,
+        });
+        releasedThreads.delete(threadId);
         clearPendingInstructions(stateDir, threadId);
         return undefined;
       }
 
       if (method === "thread/resume" || method === "thread/fork") {
-        const requireRestore = method === "thread/resume" && authEpoch !== undefined;
+        const callerHadEnvVars = hasNonEmptyCallerEnv(envVars);
+        const released = releasedThreads.get(threadId);
+        const appDataDir = resolveAppDataDir(record) ?? released?.appDataDir;
+        const hostAuthState = readStamp(appDataDir);
+        const autoAuthChanged = method === "thread/resume" &&
+          hostAuthState !== undefined &&
+          released !== undefined &&
+          hostAuthState !== released.hostAuthState;
+        const requireRestore = method === "thread/resume" && (manualEpoch !== undefined || autoAuthChanged);
         if (!stageForThread(record, threadId, stateDir, requireRestore)) {
           return reqId !== undefined ? { id: reqId, message: AUTH_RELOAD_GUARD_UNAVAILABLE } : undefined;
         }
-        workerProxiedByThread.set(threadId, isProxyActiveForRequest(record));
-        if (requireRestore && reqId !== undefined) {
-          pendingAuthEpochByRequestId.set(reqId, { threadId, authEpoch });
+        writeHostAuthStateEnv(record, hostAuthState, true);
+        const nextState: LiveThreadState = {
+          manualEpoch,
+          hostAuthState,
+          callerHadEnvVars,
+          proxied: isProxyActiveForRequest(record),
+          appDataDir,
+        };
+        if (reqId !== undefined) {
+          pendingAuthByRequestId.set(reqId, { threadId, state: nextState });
         } else {
-          committedAuthEpoch.set(threadId, authEpoch);
+          liveThreads.set(threadId, nextState);
+          releasedThreads.delete(threadId);
         }
         return undefined;
       }
 
       if (method === "turn/steer") {
-        // Pin steering to the active turn's auth marker so a reload-auth never interrupts a live turn.
-        if (committedAuthEpoch.has(threadId) && envVars && typeof envVars === "object" && !Array.isArray(envVars)) {
-          const pinned = committedAuthEpoch.get(threadId);
-          if (pinned === undefined) {
-            delete (envVars as Record<string, unknown>)[AUTH_EPOCH_ENV_KEY];
-          } else {
-            (envVars as Record<string, unknown>)[AUTH_EPOCH_ENV_KEY] = pinned;
-          }
-        }
+        // Pin steering to the active turn's auth state so neither manual reload nor login interrupts a live turn.
+        const live = liveThreads.get(threadId);
+        if (live) syncSteerAuthEnv(envVars, live);
         return undefined;
       }
 
       if (method === "turn/start") {
-        if (!committedAuthEpoch.has(threadId)) {
-          committedAuthEpoch.set(threadId, authEpoch);
+        const live = liveThreads.get(threadId);
+        const appDataDir = live?.appDataDir ?? releasedThreads.get(threadId)?.appDataDir ?? resolveAppDataDir(record);
+        const observedHostAuthState = readStamp(appDataDir);
+        const hasCallerEnv = hasNonEmptyCallerEnv(envVars);
+        if (!live) {
+          // Unattached turn/start (e.g. stray turn after failed resume): never overwrite releasedThreads baseline.
+          writeHostAuthStateEnv(record, observedHostAuthState, !hasCallerEnv);
+          if (reqId !== undefined) {
+            pendingAuthByRequestId.set(reqId, {
+              threadId,
+              state: {
+                manualEpoch,
+                hostAuthState: observedHostAuthState,
+                callerHadEnvVars: hasCallerEnv,
+                proxied: isProxyActiveForRequest(record),
+                appDataDir,
+              },
+            });
+          }
           return undefined;
         }
-        const previous = committedAuthEpoch.get(threadId);
-        const hasPopulatedEnv = Boolean(
-          envVars && typeof envVars === "object" && !Array.isArray(envVars) && Object.keys(envVars).length > 0,
-        );
-        if (hasPopulatedEnv && authEpoch !== previous) {
-          if (workerProxiedByThread.get(threadId) === false) {
+        const effectiveHostAuthState = observedHostAuthState ?? live.hostAuthState;
+        const canApplyHostState = hasCallerEnv || !live.callerHadEnvVars;
+        const manualChanged = hasCallerEnv && manualEpoch !== live.manualEpoch;
+        const hostStateChanged = canApplyHostState && effectiveHostAuthState !== live.hostAuthState;
+        if (manualChanged || hostStateChanged) {
+          if (!live.proxied) {
             return reqId !== undefined ? { id: reqId, message: AUTH_RELOAD_DIRECT_WORKER_UNSUPPORTED } : undefined;
           }
           if (!stageForThread(record, threadId, stateDir, true)) {
             return reqId !== undefined ? { id: reqId, message: AUTH_RELOAD_GUARD_UNAVAILABLE } : undefined;
           }
-          if (reqId !== undefined) pendingAuthEpochByRequestId.set(reqId, { threadId, authEpoch });
+          writeHostAuthStateEnv(record, effectiveHostAuthState, !live.callerHadEnvVars);
+          if (reqId !== undefined) {
+            pendingAuthByRequestId.set(reqId, {
+              threadId,
+              state: {
+                manualEpoch,
+                hostAuthState: effectiveHostAuthState,
+                callerHadEnvVars: live.callerHadEnvVars,
+                proxied: live.proxied,
+                appDataDir: live.appDataDir,
+              },
+            });
+          }
+          return undefined;
+        }
+        if (canApplyHostState) {
+          writeHostAuthStateEnv(record, effectiveHostAuthState, !live.callerHadEnvVars);
         }
       }
       return undefined;
@@ -420,11 +566,12 @@ export function createSessionInstructionsCoordinator() {
       if (record.method !== undefined) return;
       const id = record.id;
       if (typeof id !== "string" && typeof id !== "number") return;
-      const pending = pendingAuthEpochByRequestId.get(id);
+      const pending = pendingAuthByRequestId.get(id);
       if (!pending) return;
-      pendingAuthEpochByRequestId.delete(id);
+      pendingAuthByRequestId.delete(id);
       if (!record.error) {
-        committedAuthEpoch.set(pending.threadId, pending.authEpoch);
+        liveThreads.set(pending.threadId, pending.state);
+        releasedThreads.delete(pending.threadId);
       }
     },
   };

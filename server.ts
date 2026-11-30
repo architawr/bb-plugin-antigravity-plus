@@ -1,13 +1,14 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { registerAntigravityAuthReload } from "./auth-reload.ts";
 import { ANTIGRAVITY_ACP_DIALECT_ID } from "./dialect.ts";
-import { emptySwarmBoardSnapshot, swarmHostContract, swarmRpcContract } from "./swarm-contract.ts";
+import { emptySwarmBoardSnapshot, hostContract, swarmRpcContract } from "./swarm-contract.ts";
 import { registerAntigravityUsageSource } from "./usage.ts";
 
 export { swarmRpcContract };
 
 const PROVIDER_ID = "antigravity-plus";
 const MAX_THREAD_IDENTITY_CACHE = 256;
+const AUTH_STAMP_RPC_TIMEOUT_MS = 1_500;
 
 const launchSpec = {
   displayName: "Antigravity Provider +",
@@ -22,14 +23,31 @@ interface CachedThreadTarget {
 }
 
 export default async function antigravity(bb: BbPluginApi) {
-  const usageSource = registerAntigravityUsageSource(bb);
+  const hostClient = bb.hosts?.experimental_client
+    ? bb.hosts.experimental_client({ contract: hostContract })
+    : null;
+  const usageSource = registerAntigravityUsageSource(bb, {
+    readHostAuthStamp: hostClient
+      ? async hostId => {
+          try {
+            const response = await hostClient.call(
+              "readAuthStateStamp",
+              {},
+              { hostId, signal: AbortSignal.timeout(AUTH_STAMP_RPC_TIMEOUT_MS) },
+            );
+            return response.stamp;
+          } catch {
+            return null;
+          }
+        }
+      : undefined,
+  });
   registerAntigravityAuthReload(bb, {
     providerId: PROVIDER_ID,
     onReload: usageSource.clearCache,
   });
 
-  if (bb.hosts?.experimental_client && bb.rpc?.register) {
-    const hostClient = bb.hosts.experimental_client({ contract: swarmHostContract });
+  if (hostClient && bb.rpc?.register) {
     const threadIdentityCache = new Map<string, CachedThreadTarget>();
     let threadEventsRevision = 0;
 

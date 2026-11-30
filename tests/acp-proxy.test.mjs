@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1013,6 +1013,453 @@ test('session coordinator fails closed when launch resolution leaves acpLaunchSp
     }, root);
     assert.ok(resumeErr, 'guarded thread/resume with unwrapped spec must fail closed');
     assert.match(resumeErr.message, /restore guard/i);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('changing acp-auth-state.json automatically reloads idle workers on turn/start and scopes to each profile without reload-auth', { skip: process.platform === 'win32' }, async t => {
+  const recorderFixture = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
+  const { root, env, stateDir, launches } = setupFakeAgy(t, recorderFixture);
+  const recordFile = join(root, 'acp-recorded.jsonl');
+  const authCacheDir = join(env.HOME, '.gemini', 'antigravity-cli', 'cache');
+  const authStateFile = join(authCacheDir, 'acp-auth-state.json');
+  mkdirSync(authCacheDir, { recursive: true });
+  writeFileSync(authStateFile, '{"methodId":"google-oauth"}\n', { mode: 0o600 });
+
+  let bumpSeq = 1;
+  const rewriteAuthState = (targetFile = authStateFile) => {
+    bumpSeq += 1;
+    const tmp = `${targetFile}.tmp.${bumpSeq}`;
+    writeFileSync(tmp, `{"methodId":"google-oauth","seq":${bumpSeq}}\n`, { mode: 0o600 });
+    const future = new Date(Date.now() + bumpSeq * 2000);
+    utimesSync(tmp, future, future);
+    renameSync(tmp, targetFile);
+  };
+
+  await withHost({
+    ...env,
+    BB_TEST_DATA_DIR: stateDir,
+    RECORD_FILE: recordFile,
+  }, async ({ call, messages, waitFor }) => {
+    const base = sessionParams(root, 'thr_auto_reload');
+    const started = await call('thread/start', {
+      ...base,
+      options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_auto_reload' }, instructions: 'Stay sharp.' },
+    });
+    const sessionId = started.result?.providerThreadId;
+    assert.ok(sessionId, JSON.stringify(started));
+
+    const runTurn = async (clientRequestId, text, threadBase = base, threadSessionId = sessionId, extraEnv = {}) => {
+      const from = messages.length;
+      const turn = await call('turn/start', {
+        ...threadBase,
+        providerThreadId: threadSessionId,
+        clientRequestId,
+        input: [{ type: 'text', text }],
+        options: { ...threadBase.options, envVars: { BB_THREAD_ID: threadBase.threadId, ...extraEnv } },
+      });
+      assert.ok(turn.result, JSON.stringify(turn));
+      await waitFor(m => messages.indexOf(m) >= from && m.method === 'thread/delta' &&
+        m.params?.threadId === threadBase.threadId &&
+        m.params.deltas?.some(d => d.kind === 'turn.boundary'));
+      return messages.slice(from);
+    };
+
+    // 1. Turns 1 & 2 with unchanged acp-auth-state.json stay on worker #1.
+    await runTurn('creq_23456789ea', 'turn 1');
+    assert.equal(launches().length, 1);
+    await runTurn('creq_23456789eb', 'turn 2');
+    assert.equal(launches().length, 1, 'unchanged acp-auth-state.json must not rebuild the worker');
+
+    // 2. Rewrite acp-auth-state.json without running reload-auth -> Turn 3 rebuilds and restores the same sessionId.
+    rewriteAuthState();
+    await runTurn('creq_23456789ec', 'turn 3 after auto login switch');
+    assert.equal(launches().length, 2, 'acp-auth-state.json change must automatically rebuild the worker on turn/start');
+    const recAfterAuto = readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+    assert.equal(recAfterAuto.filter(m => m.method === 'session/new').length, 1, 'must never start a second session/new');
+    assert.ok(
+      recAfterAuto.some(m => (m.method === 'session/load' || m.method === 'session/resume') && m.params?.sessionId === sessionId),
+      'rebuilt worker must restore original sessionId',
+    );
+
+    // 3. Turn 4 with same new auth state stays on worker #2.
+    await runTurn('creq_23456789ed', 'turn 4 stable');
+    assert.equal(launches().length, 2);
+  });
+
+  // 4. Custom profile thread (separate stateDir) watches its own appDataDir and ignores changes to the default profile.
+  const altCacheDir = join(env.HOME, '.gemini', 'alt-profile', 'cache');
+  const altAuthFile = join(altCacheDir, 'acp-auth-state.json');
+  mkdirSync(altCacheDir, { recursive: true });
+  writeFileSync(altAuthFile, '{"methodId":"google-oauth"}\n', { mode: 0o600 });
+  const altStateDir = join(root, 'alt-state');
+  await withHost({
+    ...env,
+    BB_ANTIGRAVITY_TASK_STATE_DIR: altStateDir,
+    BB_TEST_DATA_DIR: altStateDir,
+  }, async ({ call, messages, waitFor }) => {
+    const altBase = sessionParams(root, 'thr_auto_alt');
+    const startedAlt = await call('thread/start', {
+      ...altBase,
+      options: {
+        ...altBase.options,
+        envVars: { BB_THREAD_ID: 'thr_auto_alt', BB_ANTIGRAVITY_APP_DATA_DIR: 'alt-profile' },
+      },
+    });
+    const altSessionId = startedAlt.result?.providerThreadId;
+    assert.ok(altSessionId, JSON.stringify(startedAlt));
+    const launchesBeforeDefaultBump = launches().length;
+
+    const runAltTurn = async (clientRequestId, text) => {
+      const from = messages.length;
+      const res = await call('turn/start', {
+        ...altBase,
+        providerThreadId: altSessionId,
+        clientRequestId,
+        input: [{ type: 'text', text }],
+        options: {
+          ...altBase.options,
+          envVars: { BB_THREAD_ID: 'thr_auto_alt', BB_ANTIGRAVITY_APP_DATA_DIR: 'alt-profile' },
+        },
+      });
+      assert.ok(res.result, JSON.stringify(res));
+      await waitFor(m => messages.indexOf(m) >= from && m.method === 'thread/delta' &&
+        m.params?.threadId === 'thr_auto_alt' &&
+        m.params.deltas?.some(d => d.kind === 'turn.boundary'));
+    };
+
+    rewriteAuthState(authStateFile); // default profile only
+    await runAltTurn('creq_23456789ej', 'default profile change ignored');
+    assert.equal(launches().length, launchesBeforeDefaultBump, 'default profile auth change must not reload alt-profile thread');
+
+    rewriteAuthState(altAuthFile); // alt-profile auth change
+    await runAltTurn('creq_23456789ek', 'alt profile change reloads');
+    assert.equal(launches().length, launchesBeforeDefaultBump + 1, 'alt-profile auth change must reload alt-profile thread');
+  });
+});
+
+test('mid-turn turn/steer pins host auth state so an acp-auth-state.json change waits for the next turn/start', { skip: process.platform === 'win32' }, async t => {
+  const recorderFixture = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
+  const { root, env, stateDir, launches } = setupFakeAgy(t, recorderFixture);
+  const authCacheDir = join(env.HOME, '.gemini', 'antigravity-cli', 'cache');
+  const authStateFile = join(authCacheDir, 'acp-auth-state.json');
+  mkdirSync(authCacheDir, { recursive: true });
+  writeFileSync(authStateFile, '{"methodId":"google-oauth"}\n', { mode: 0o600 });
+
+  await withHost({
+    ...env,
+    BB_TEST_DATA_DIR: stateDir,
+    AGY_TEST_STEER_STREAM: '1',
+  }, async ({ call, messages, waitFor }) => {
+    const base = sessionParams(root, 'thr_auto_steer');
+    const started = await call('thread/start', {
+      ...base,
+      options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_auto_steer' } },
+    });
+    const sessionId = started.result?.providerThreadId;
+    assert.ok(sessionId);
+
+    const turn1 = await call('turn/start', {
+      ...base,
+      providerThreadId: sessionId,
+      clientRequestId: 'creq_23456789fa',
+      input: [{ type: 'text', text: 'initial turn' }],
+      options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_auto_steer' } },
+    });
+    assert.ok(turn1.result);
+    await waitFor(m => m.method === 'thread/delta' && m.params?.deltas?.some(d => d.kind === 'item.textDelta' && d.text === 'half written reply'));
+
+    // Rewrite acp-auth-state.json while turn 1 is mid-stream, then steer.
+    const tmp = `${authStateFile}.tmp`;
+    writeFileSync(tmp, '{"methodId":"google-oauth","seq":2}\n', { mode: 0o600 });
+    const future = new Date(Date.now() + 4000);
+    utimesSync(tmp, future, future);
+    renameSync(tmp, authStateFile);
+
+    const beforeSteer = messages.length;
+    const steered = await call('turn/steer', {
+      ...base,
+      providerThreadId: sessionId,
+      expectedTurnId: 'turn-1',
+      clientRequestId: 'creq_23456789fb',
+      input: [{ type: 'text', text: 'steer after login' }],
+      options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_auto_steer' } },
+    });
+    assert.ok(steered.result, JSON.stringify(steered));
+    await waitFor(m => messages.indexOf(m) >= beforeSteer && m.method === 'thread/delta' &&
+      m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+    assert.equal(launches().length, 1, 'turn/steer must stay pinned and never rebuild mid-turn');
+
+    // Next turn/start picks up the new auth state and rebuilds the worker.
+    const beforeTurn2 = messages.length;
+    const turn2 = await call('turn/start', {
+      ...base,
+      providerThreadId: sessionId,
+      clientRequestId: 'creq_23456789fc',
+      input: [{ type: 'text', text: 'next turn after steer' }],
+      options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_auto_steer' } },
+    });
+    assert.ok(turn2.result, JSON.stringify(turn2));
+    await waitFor(m => messages.indexOf(m) >= beforeTurn2 && m.method === 'thread/delta' &&
+      m.params?.deltas?.some(d => d.kind === 'item.textDelta' && d.text === 'half written reply'));
+    assert.equal(launches().length, 2, 'next turn/start must automatically rebuild with the new auth state');
+  });
+});
+
+test('auto-detected auth state change guards restore on loaded turn/start, released thread/resume, and direct-launched workers', { skip: process.platform === 'win32' }, async t => {
+  const recorderFixture = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
+  const { root, env, stateDir, launches } = setupFakeAgy(t, recorderFixture);
+  const recordFile = join(root, 'acp-auto-guard.jsonl');
+  const authCacheDir = join(env.HOME, '.gemini', 'antigravity-cli', 'cache');
+  const authStateFile = join(authCacheDir, 'acp-auth-state.json');
+  mkdirSync(authCacheDir, { recursive: true });
+  writeFileSync(authStateFile, '{"methodId":"google-oauth"}\n', { mode: 0o600 });
+
+  let bumpSeq = 1;
+  const rewriteAuthState = () => {
+    bumpSeq += 1;
+    const tmp = `${authStateFile}.tmp.${bumpSeq}`;
+    writeFileSync(tmp, `{"methodId":"google-oauth","seq":${bumpSeq}}\n`, { mode: 0o600 });
+    const future = new Date(Date.now() + bumpSeq * 2000);
+    utimesSync(tmp, future, future);
+    renameSync(tmp, authStateFile);
+  };
+
+  await withHost({
+    ...env,
+    BB_TEST_DATA_DIR: stateDir,
+    RECORD_FILE: recordFile,
+    AGY_TEST_FAIL_RESUME: '1',
+  }, async ({ call, messages, waitFor }) => {
+    // 1. Loaded worker: acp-auth-state.json change + failing restore must refuse session/new fallback.
+    const base = sessionParams(root, 'thr_auto_guard');
+    const started = await call('thread/start', {
+      ...base,
+      options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_auto_guard' } },
+    });
+    const sessionId = started.result?.providerThreadId;
+    assert.ok(sessionId);
+
+    const from1 = messages.length;
+    assert.ok((await call('turn/start', {
+      ...base,
+      providerThreadId: sessionId,
+      clientRequestId: 'creq_23456789ga',
+      input: [{ type: 'text', text: 'baseline turn' }],
+      options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_auto_guard' } },
+    })).result);
+    await waitFor(m => messages.indexOf(m) >= from1 && m.method === 'thread/delta' &&
+      m.params?.deltas?.some(d => d.kind === 'turn.boundary'));
+    assert.equal(launches().length, 1);
+
+    rewriteAuthState();
+    const failedTurn = await call('turn/start', {
+      ...base,
+      providerThreadId: sessionId,
+      clientRequestId: 'creq_23456789gb',
+      input: [{ type: 'text', text: 'must refuse empty session' }],
+      options: { ...base.options, envVars: { BB_THREAD_ID: 'thr_auto_guard' } },
+    });
+    assert.ok(failedTurn.error, 'auto-reload must refuse empty-session fallback when restore fails');
+    assert.match(failedTurn.error.message, /Refusing to start an empty session/i);
+    const rec1 = readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+    assert.equal(rec1.filter(m => m.method === 'session/new').length, 1, 'no second session/new may reach agy');
+
+    // 2. Released thread (thread/stop -> auth state changes -> thread/resume) also enforces requireRestore.
+    const relBase = sessionParams(root, 'thr_auto_released');
+    const startedRel = await call('thread/start', {
+      ...relBase,
+      options: { ...relBase.options, envVars: { BB_THREAD_ID: 'thr_auto_released' } },
+    });
+    const relSessionId = startedRel.result?.providerThreadId;
+    assert.ok(relSessionId);
+    const stoppedRel = await call('thread/stop', {
+      threadId: 'thr_auto_released',
+      providerThreadId: relSessionId,
+      intent: 'release',
+      activeTurnId: null,
+    });
+    assert.equal(stoppedRel.result?.ok, true, JSON.stringify(stoppedRel));
+    rewriteAuthState();
+    const failedResume = await call('thread/resume', {
+      ...relBase,
+      providerThreadId: relSessionId,
+      options: { ...relBase.options, envVars: { BB_THREAD_ID: 'thr_auto_released' } },
+    });
+    assert.ok(failedResume.error, 'released thread/resume after auto auth-state change must enforce requireRestore');
+    assert.match(failedResume.error.message, /Refusing to start an empty session/i);
+
+    // 3. Direct-launched worker (BB_AGY_ACP_PROXY=0) fails closed when acp-auth-state.json changes.
+    const directBase = sessionParams(root, 'thr_auto_direct');
+    directBase.options.providerOptions.acpLaunchSpec.env = {};
+    const startedDirect = await call('thread/start', {
+      ...directBase,
+      options: { ...directBase.options, envVars: { BB_THREAD_ID: 'thr_auto_direct', BB_AGY_ACP_PROXY: '0' } },
+    });
+    assert.ok(startedDirect.result?.providerThreadId);
+    rewriteAuthState();
+    const directAutoReload = await call('turn/start', {
+      ...directBase,
+      providerThreadId: startedDirect.result.providerThreadId,
+      clientRequestId: 'creq_23456789gc',
+      input: [{ type: 'text', text: 'blocked auto reload on direct worker' }],
+      options: { ...directBase.options, envVars: { BB_THREAD_ID: 'thr_auto_direct' } },
+    });
+    assert.ok(directAutoReload.error, 'direct worker must fail closed when acp-auth-state.json changes');
+    assert.match(directAutoReload.error.message, /without the ACP proxy wrapper/i);
+  });
+});
+
+test('coordinator guards undefined-to-defined stamp transitions, keeps empty steer envVars empty, and preserves failed-resume baseline across stray turn/start', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-coord-edge-'));
+  let stamp;
+  const wrappedSpec = { displayName: 'Antigravity', command: process.execPath, args: ['/plugin/host.js', AGY_ACP_PROXY_FLAG, 'agy', 'acp'], env: {} };
+  const coordinator = createSessionInstructionsCoordinator({
+    resolveAppDataDir: () => root,
+    readAuthStateStamp: () => stamp,
+  });
+  try {
+    // 1. Thread started with undefined stamp (transient stat error): later real stamp must stage requireRestore (never unguarded rebuild).
+    stamp = undefined;
+    assert.equal(coordinator.handleInboundRequest({
+      id: 1,
+      method: 'thread/start',
+      params: { threadId: 'thr_undef', options: { envVars: {}, providerOptions: { acpLaunchSpec: wrappedSpec } } },
+    }, root), undefined);
+
+    stamp = 'file:1:1:29';
+    const turnReq = {
+      id: 2,
+      method: 'turn/start',
+      params: { threadId: 'thr_undef', options: { envVars: {}, providerOptions: { acpLaunchSpec: wrappedSpec } } },
+    };
+    assert.equal(coordinator.handleInboundRequest(turnReq, root), undefined);
+    assert.equal(turnReq.params.options.envVars.BB_ANTIGRAVITY_AUTH_STATE, 'file:1:1:29');
+    const pendingFiles = readdirSync(join(root, 'pending'));
+    assert.ok(pendingFiles.includes('thr_undef.json'), 'undefined -> defined transition must stage requireRestore guard');
+    const staged = JSON.parse(readFileSync(join(root, 'pending', 'thr_undef.json'), 'utf8'));
+    assert.equal(staged.requireRestore, true);
+    coordinator.processStdoutMessage({ jsonrpc: '2.0', id: 2, result: { ok: true } });
+
+    // 2. Thread started with caller envVars: turn/steer with empty {} must stay empty so SDK keeps session.construction.envVars.
+    stamp = 'file:10:1:29';
+    assert.equal(coordinator.handleInboundRequest({
+      id: 3,
+      method: 'thread/start',
+      params: { threadId: 'thr_empty_steer', options: { envVars: { FOO: '1' }, providerOptions: { acpLaunchSpec: wrappedSpec } } },
+    }, root), undefined);
+    const emptySteer = {
+      id: 4,
+      method: 'turn/steer',
+      params: { threadId: 'thr_empty_steer', options: { envVars: {}, providerOptions: { acpLaunchSpec: wrappedSpec } } },
+    };
+    assert.equal(coordinator.handleInboundRequest(emptySteer, root), undefined);
+    assert.deepEqual(emptySteer.params.options.envVars, {}, 'empty steer envVars must not be populated when caller had envVars');
+
+    // Spoofed BB_ANTIGRAVITY_AUTH_STATE alone on steer must be stripped back to empty {}.
+    const spoofedSteer = {
+      id: 5,
+      method: 'turn/steer',
+      params: {
+        threadId: 'thr_empty_steer',
+        options: { envVars: { BB_ANTIGRAVITY_AUTH_STATE: 'spoofed' }, providerOptions: { acpLaunchSpec: wrappedSpec } },
+      },
+    };
+    assert.equal(coordinator.handleInboundRequest(spoofedSteer, root), undefined);
+    assert.deepEqual(spoofedSteer.params.options.envVars, {});
+
+    // 3. Stray turn/start after failed resume must NOT erase lastAuthStateByThread baseline.
+    stamp = 'file:100:1:29';
+    assert.equal(coordinator.handleInboundRequest({
+      id: 10,
+      method: 'thread/start',
+      params: { threadId: 'thr_stray', options: { envVars: { BB_THREAD_ID: 'thr_stray' }, providerOptions: { acpLaunchSpec: wrappedSpec } } },
+    }, root), undefined);
+    assert.equal(coordinator.handleInboundRequest({
+      id: 11,
+      method: 'thread/stop',
+      params: { threadId: 'thr_stray' },
+    }, root), undefined);
+
+    stamp = 'file:200:2:29';
+    assert.equal(coordinator.handleInboundRequest({
+      id: 12,
+      method: 'thread/resume',
+      params: { threadId: 'thr_stray', options: { envVars: { BB_THREAD_ID: 'thr_stray' }, providerOptions: { acpLaunchSpec: wrappedSpec } } },
+    }, root), undefined);
+    coordinator.processStdoutMessage({ jsonrpc: '2.0', id: 12, error: { code: -32000, message: 'restore failed' } });
+    // Stray turn/start arrives while no session is loaded and SDK returns an error.
+    assert.equal(coordinator.handleInboundRequest({
+      id: 13,
+      method: 'turn/start',
+      params: { threadId: 'thr_stray', options: { envVars: { BB_THREAD_ID: 'thr_stray' }, providerOptions: { acpLaunchSpec: wrappedSpec } } },
+    }, root), undefined);
+    coordinator.processStdoutMessage({ jsonrpc: '2.0', id: 13, error: { code: -32000, message: 'No active ACP session' } });
+
+    // Next thread/resume must STILL see stamp A -> B and stage requireRestore.
+    rmSync(join(root, 'pending', 'thr_stray.json'), { force: true });
+    assert.equal(coordinator.handleInboundRequest({
+      id: 14,
+      method: 'thread/resume',
+      params: { threadId: 'thr_stray', options: { envVars: { BB_THREAD_ID: 'thr_stray' }, providerOptions: { acpLaunchSpec: wrappedSpec } } },
+    }, root), undefined);
+    const restaged = JSON.parse(readFileSync(join(root, 'pending', 'thr_stray.json'), 'utf8'));
+    assert.equal(restaged.requireRestore, true, 'retry thread/resume after stray turn/start must still require restore');
+
+    // 4. Long-lived loaded thread outlasting 600 other thread starts must NOT be evicted or suffer an unguarded rebuild.
+    stamp = 'file:500:1:29';
+    assert.equal(coordinator.handleInboundRequest({
+      id: 100,
+      method: 'thread/start',
+      params: { threadId: 'thr_long_lived', options: { envVars: { FOO: '1' }, providerOptions: { acpLaunchSpec: wrappedSpec } } },
+    }, root), undefined);
+    for (let i = 0; i < 600; i += 1) {
+      assert.equal(coordinator.handleInboundRequest({
+        id: 200 + i,
+        method: 'thread/start',
+        params: { threadId: `thr_churn_${i}`, options: { envVars: { FOO: '1' }, providerOptions: { acpLaunchSpec: wrappedSpec } } },
+      }, root), undefined);
+    }
+    stamp = 'file:600:2:29';
+    const longLivedTurn = {
+      id: 900,
+      method: 'turn/start',
+      params: { threadId: 'thr_long_lived', options: { envVars: { FOO: '1' }, providerOptions: { acpLaunchSpec: wrappedSpec } } },
+    };
+    assert.equal(coordinator.handleInboundRequest(longLivedTurn, root), undefined);
+    assert.equal(longLivedTurn.params.options.envVars.BB_ANTIGRAVITY_AUTH_STATE, 'file:600:2:29');
+    const longLivedPending = JSON.parse(readFileSync(join(root, 'pending', 'thr_long_lived.json'), 'utf8'));
+    assert.equal(longLivedPending.requireRestore, true, 'long-lived thread must never lose its restore guard after >512 other threads');
+
+    // 5. Failed no-change thread/resume must NOT erase the released baseline before a subsequent login + retry.
+    stamp = 'file:700:1:29';
+    assert.equal(coordinator.handleInboundRequest({
+      id: 1000,
+      method: 'thread/start',
+      params: { threadId: 'thr_fail_nochange', options: { envVars: { BB_THREAD_ID: 'thr_fail_nochange' }, providerOptions: { acpLaunchSpec: wrappedSpec } } },
+    }, root), undefined);
+    assert.equal(coordinator.handleInboundRequest({
+      id: 1001,
+      method: 'thread/stop',
+      params: { threadId: 'thr_fail_nochange' },
+    }, root), undefined);
+    // Resume with unchanged stamp fails.
+    assert.equal(coordinator.handleInboundRequest({
+      id: 1002,
+      method: 'thread/resume',
+      params: { threadId: 'thr_fail_nochange', options: { envVars: { BB_THREAD_ID: 'thr_fail_nochange' }, providerOptions: { acpLaunchSpec: wrappedSpec } } },
+    }, root), undefined);
+    coordinator.processStdoutMessage({ jsonrpc: '2.0', id: 1002, error: { code: -32000, message: 'temporary resume error' } });
+    // Now user switches accounts and retries thread/resume: must stage requireRestore.
+    stamp = 'file:800:2:29';
+    assert.equal(coordinator.handleInboundRequest({
+      id: 1003,
+      method: 'thread/resume',
+      params: { threadId: 'thr_fail_nochange', options: { envVars: { BB_THREAD_ID: 'thr_fail_nochange' }, providerOptions: { acpLaunchSpec: wrappedSpec } } },
+    }, root), undefined);
+    const afterFailedNoChange = JSON.parse(readFileSync(join(root, 'pending', 'thr_fail_nochange.json'), 'utf8'));
+    assert.equal(afterFailedNoChange.requireRestore, true, 'failed no-change resume must preserve released baseline for next login + resume');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

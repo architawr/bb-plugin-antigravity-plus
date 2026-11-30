@@ -385,6 +385,25 @@ function walkRuntimeModule(mod) {
 for (const entryMod of ["server.ts", "host.ts", "app.tsx"]) {
   walkRuntimeModule(entryMod);
 }
+// Security boundary fitness check: auth-state.ts and auth-reload.ts must never read file contents,
+// spawn subprocesses, or touch OS keychains.
+const FORBIDDEN_AUTH_IMPORT_RE = /from\s+["'](?:node:)?child_process["']|["'](?:\/usr\/bin\/)?security["']/;
+const FORBIDDEN_AUTH_CALL_RE = /\b(readFileSync|readFile|openSync|createReadStream|execFile|execFileSync|execSync|spawn|spawnSync)\s*\(/;
+for (const authMod of ["auth-state.ts", "auth-reload.ts"]) {
+  const srcNoComments = readUtf8(authMod).replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "");
+  const forbidden = srcNoComments.match(FORBIDDEN_AUTH_IMPORT_RE) ?? srcNoComments.match(FORBIDDEN_AUTH_CALL_RE);
+  if (forbidden) {
+    fail(`${authMod} violates zero-credential/no-subprocess boundary (matched "${forbidden[0]}")`);
+  }
+}
+// Host RPC contract fitness check: every method declared in hostContract must be implemented by host.ts.
+const { hostContract } = await import("../swarm-contract.ts");
+const { default: hostEntry } = await import("../host.ts");
+for (const method of Object.keys(hostContract)) {
+  if (typeof hostEntry?.handlers?.[method] !== "function") {
+    fail(`host.ts is missing hostContract RPC handler "${method}"`);
+  }
+}
 for (const path of packedPaths) {
   if (path.endsWith(".map") || path.startsWith(".env") || path.includes("scratch/")) {
     fail(`Disallowed file "${path}" included in npm pack output`);

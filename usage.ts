@@ -201,6 +201,23 @@ function isExpiredFailure(text: string): boolean {
   );
 }
 
+function isApiKeyQuotaFailure(text: string): boolean {
+  const lower = text.toLowerCase();
+  return lower.includes("gemini_api_key") || lower.includes("no account quota");
+}
+
+function apiKeyQuotaResult(): ProviderUsageResult {
+  return {
+    supported: true,
+    usage: {
+      status: "error",
+      message: "GEMINI_API_KEY sign-in has no Antigravity subscription quota.",
+      planLabel: "GEMINI_API_KEY",
+      accountEmail: null,
+    },
+  };
+}
+
 export async function readAntigravityProviderUsage(options?: {
   command?: string;
   cwd?: string;
@@ -233,6 +250,9 @@ export async function readAntigravityProviderUsage(options?: {
     const combined = `${stdout}\n${stderr}`;
     const normalized = normalizeAntigravityUsageOutput(stdout);
     const usage = normalized.usage as { status: string };
+    if (usage.status === "error" && isApiKeyQuotaFailure(combined)) {
+      return apiKeyQuotaResult();
+    }
     if (usage.status === "error" && isUnauthenticatedFailure(combined)) {
       return { supported: true, usage: { status: "unauthenticated" } };
     }
@@ -248,6 +268,9 @@ export async function readAntigravityProviderUsage(options?: {
     const stderr = error && typeof error === "object" && "stderr" in error && typeof error.stderr === "string" ? error.stderr : "";
     const message = error instanceof Error ? error.message : String(error);
     const combined = `${message}\n${stdout}\n${stderr}`;
+    if (isApiKeyQuotaFailure(combined)) {
+      return apiKeyQuotaResult();
+    }
     if (isUnauthenticatedFailure(combined)) {
       return { supported: true, usage: { status: "unauthenticated" } };
     }
@@ -340,22 +363,71 @@ const providerUsageSourceContract = defineRpcContract({
 
 const resourceIdTupleSchema = z.tuple([z.string().min(1), z.string().min(1)]);
 
-export function registerAntigravityUsageSource(bb: BbPluginApi): { clearCache(hostId?: string): void } {
+export interface AntigravityUsageSourceOptions {
+  /** Optional host-side non-secret auth metadata reader to auto-invalidate usage cache on login switches. */
+  readHostAuthStamp?: (hostId: string) => Promise<string | null>;
+}
+
+export function registerAntigravityUsageSource(
+  bb: BbPluginApi,
+  options?: AntigravityUsageSourceOptions,
+): { clearCache(hostId?: string): void } {
   if (!bb.rpc || !bb.sdk) return { clearCache() {} };
 
   type CachedObservation = z.infer<typeof getResourceOutputSchema>;
   const cache = new Map<string, CachedObservation>();
-  const inflight = new Map<string, { refresh: boolean; generation: number; promise: Promise<CachedObservation> }>();
+  const cachedAuthStamp = new Map<string, string | null>();
+  const inflight = new Map<string, {
+    refresh: boolean;
+    generation: number;
+    authStamp: string | null;
+    promise: Promise<CachedObservation>;
+  }>();
   let globalGeneration = 0;
   const hostGenerations = new Map<string, number>();
   const lastFreshGeneration = new Map<string, number>();
 
   const generationForHost = (hostId: string): number => globalGeneration + (hostGenerations.get(hostId) ?? 0);
 
+  const readAuthStamp = async (hostId: string): Promise<string | null> => {
+    if (!options?.readHostAuthStamp) return null;
+    try {
+      const value = await options.readHostAuthStamp(hostId);
+      return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const evictResource = (resourceId: string): void => {
+    cache.delete(resourceId);
+    cachedAuthStamp.delete(resourceId);
+  };
+
+  type HostLookupResult =
+    | { kind: "connected" }
+    | { kind: "disconnected" }
+    | { kind: "not_found" }
+    | { kind: "error" };
+
+  const lookupHost = async (hostId: string): Promise<HostLookupResult> => {
+    try {
+      const host = await bb.sdk.hosts.get({ hostId });
+      return host.status === "disconnected" ? { kind: "disconnected" } : { kind: "connected" };
+    } catch (error) {
+      if (error instanceof Error && "status" in error && error.status === 404) {
+        return { kind: "not_found" };
+      }
+      return { kind: "error" };
+    }
+  };
+
   const loadResource = async (
     resourceId: string,
     refresh: boolean,
     expectedGeneration: number,
+    observedAuthStamp: string | null,
+    hostState: HostLookupResult,
   ): Promise<CachedObservation> => {
     const [hostId, providerId] = resourceIdTupleSchema.parse(JSON.parse(resourceId));
     const previous = cache.get(resourceId);
@@ -371,16 +443,12 @@ export function registerAntigravityUsageSource(bb: BbPluginApi): { clearCache(ho
         },
       });
 
-    try {
-      const host = await bb.sdk.hosts.get({ hostId });
-      if (host.status === "disconnected") return unavailable("Machine is disconnected.");
-    } catch (error) {
-      if (error instanceof Error && "status" in error && error.status === 404) {
-        cache.delete(resourceId);
-        throw new Error("Usage resource no longer exists.");
-      }
-      return unavailable("Usage could not be collected from this machine.");
+    if (hostState.kind === "not_found") {
+      evictResource(resourceId);
+      throw new Error("Usage resource no longer exists.");
     }
+    if (hostState.kind === "disconnected") return unavailable("Machine is disconnected.");
+    if (hostState.kind === "error") return unavailable("Usage could not be collected from this machine.");
 
     let providers;
     try {
@@ -389,15 +457,18 @@ export function registerAntigravityUsageSource(bb: BbPluginApi): { clearCache(ho
       return unavailable("Usage could not be collected from this machine.");
     }
     if (!providers.some(p => p.id === providerId && p.pluginId === (bb.pluginId ?? PLUGIN_ID) && p.id === PROVIDER_ID)) {
-      cache.delete(resourceId);
+      evictResource(resourceId);
       throw new Error("Usage resource no longer exists.");
     }
 
     const needsGenerationRefresh =
       expectedGeneration > 0 && (lastFreshGeneration.get(resourceId) ?? 0) < expectedGeneration;
+    const previousAuthStamp = cachedAuthStamp.get(resourceId) ?? null;
+    const authStampChanged = observedAuthStamp !== null && observedAuthStamp !== previousAuthStamp;
     if (
       !refresh &&
       !needsGenerationRefresh &&
+      !authStampChanged &&
       previous?.usage.status === "ok" &&
       previous.observedAt !== null &&
       Date.now() - previous.observedAt < USAGE_CACHE_TTL_MS
@@ -409,7 +480,7 @@ export function registerAntigravityUsageSource(bb: BbPluginApi): { clearCache(ho
       const limits = await bb.sdk.system.usageLimits({
         hostId,
         providerId,
-        refresh: refresh || needsGenerationRefresh,
+        refresh: refresh || needsGenerationRefresh || authStampChanged,
       });
       const rawUsage = limits[providerId];
       if (!rawUsage) {
@@ -435,8 +506,14 @@ export function registerAntigravityUsageSource(bb: BbPluginApi): { clearCache(ho
             : {}),
         },
       });
-      if (generationForHost(hostId) === expectedGeneration) {
+      const postFetchAuthStamp = observedAuthStamp !== null ? await readAuthStamp(hostId) : null;
+      const stampMovedMidFetch =
+        postFetchAuthStamp !== null && observedAuthStamp !== null && postFetchAuthStamp !== observedAuthStamp;
+      if (generationForHost(hostId) === expectedGeneration && !stampMovedMidFetch) {
         cache.set(resourceId, result);
+        if (observedAuthStamp !== null) {
+          cachedAuthStamp.set(resourceId, observedAuthStamp);
+        }
         if (rawUsage.status === "ok") lastFreshGeneration.set(resourceId, expectedGeneration);
       }
       return result;
@@ -447,17 +524,23 @@ export function registerAntigravityUsageSource(bb: BbPluginApi): { clearCache(ho
 
   const collectResource = async (resourceId: string, refresh: boolean): Promise<CachedObservation> => {
     const [hostId] = resourceIdTupleSchema.parse(JSON.parse(resourceId));
+    const hostState = await lookupHost(hostId);
+    const currentAuthStamp = hostState.kind === "connected" ? await readAuthStamp(hostId) : null;
+    // Read generation after async host/stamp lookups so a concurrent clearCache() is never missed.
     const currentGeneration = generationForHost(hostId);
     const existing = inflight.get(resourceId);
     if (existing) {
-      if (existing.generation === currentGeneration && (!refresh || existing.refresh)) return existing.promise;
+      const stampChanged = currentAuthStamp !== null && currentAuthStamp !== existing.authStamp;
+      if (existing.generation === currentGeneration && !stampChanged && (!refresh || existing.refresh)) {
+        return existing.promise;
+      }
       await existing.promise.catch(() => {});
       return collectResource(resourceId, refresh);
     }
-    const promise = loadResource(resourceId, refresh, currentGeneration).finally(() => {
+    const promise = loadResource(resourceId, refresh, currentGeneration, currentAuthStamp, hostState).finally(() => {
       if (inflight.get(resourceId)?.promise === promise) inflight.delete(resourceId);
     });
-    inflight.set(resourceId, { refresh, generation: currentGeneration, promise });
+    inflight.set(resourceId, { refresh, generation: currentGeneration, authStamp: currentAuthStamp, promise });
     return promise;
   };
 
@@ -513,7 +596,7 @@ export function registerAntigravityUsageSource(bb: BbPluginApi): { clearCache(ho
           } catch {
             // Fall through and evict malformed cache keys.
           }
-          cache.delete(cachedId);
+          evictResource(cachedId);
         }
         return { resources };
       },
@@ -530,13 +613,14 @@ export function registerAntigravityUsageSource(bb: BbPluginApi): { clearCache(ho
       if (!hostId) {
         globalGeneration += 1;
         cache.clear();
+        cachedAuthStamp.clear();
         return;
       }
       hostGenerations.set(hostId, (hostGenerations.get(hostId) ?? 0) + 1);
       for (const cachedId of [...cache.keys()]) {
         try {
           const [cachedHostId] = resourceIdTupleSchema.parse(JSON.parse(cachedId));
-          if (cachedHostId === hostId) cache.delete(cachedId);
+          if (cachedHostId === hostId) evictResource(cachedId);
         } catch {
           // Ignore malformed keys here.
         }
