@@ -69,7 +69,7 @@ function isDirectoryOrMissing(path: string): boolean {
   }
 }
 
-const PROXY_HOST_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
+const PROXY_HOST_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const PROXY_HOST_TOUCH_MS = 24 * 60 * 60 * 1000;
 
 function sameFileContent(left: string, right: string): boolean {

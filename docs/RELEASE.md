@@ -68,7 +68,7 @@ Run these steps on a machine with BB. The live checks also require a signed-in `
    git push origin main vX.Y.Z
    gh release create vX.Y.Z --title "vX.Y.Z" --latest --notes "<release notes>"
    ```
-   Never move a published tag. Cut a patch version for follow-up fixes. Push the explicit `vX.Y.Z` tag (rather than `--follow-tags`) so older ancestor tags are not pushed unintentionally.
+   Never move a published tag. Cut a patch version for follow-up fixes. Push the explicit `vX.Y.Z` tag (rather than `--follow-tags`) so older ancestor tags are not pushed unintentionally. When publishing releases that users on `v0.2.11` or earlier may upgrade to directly, include a one-line upgrade note reminding them to stop and resume pre-`v0.2.12` active threads (or restart BB once) if they hit `Cannot find module .../plugin-host-artifacts/antigravity-plus/.../host.mjs`.
 
 ## 3. Updating the BB Community marketplace
 

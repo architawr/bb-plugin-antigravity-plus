@@ -253,8 +253,8 @@ test('the stable proxy copy tracks its artifact, replaces symlinks, keeps fresh 
       assert.equal(statMode(replaced), 0o600);
     }
 
-    // Copies of other builds are kept while recent (including fresh empty dirs racing concurrent installs)
-    // and removed once unused for two weeks.
+    // Copies of other builds are kept while recent (including 15-day copies and fresh empty dirs racing installs)
+    // and removed once unused for 30 days.
     const recent = join(hostCacheDir, 'a'.repeat(64));
     const old = join(hostCacheDir, 'b'.repeat(64));
     const emptyFresh = join(hostCacheDir, 'c'.repeat(64));
@@ -264,8 +264,10 @@ test('the stable proxy copy tracks its artifact, replaces symlinks, keeps fresh 
       writeFileSync(join(dir, 'host.mjs'), '// other');
     }
     mkdirSync(emptyFresh, { recursive: true });
-    const longAgo = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000);
-    utimesSync(join(old, 'host.mjs'), longAgo, longAgo);
+    const fifteenDaysAgo = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000);
+    const thirtyOneDaysAgo = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000);
+    utimesSync(join(recent, 'host.mjs'), fifteenDaysAgo, fifteenDaysAgo);
+    utimesSync(join(old, 'host.mjs'), thirtyOneDaysAgo, thirtyOneDaysAgo);
     const nextDigest = 'f'.repeat(64);
     mkdirSync(join(root, 'artifacts', nextDigest), { recursive: true });
     writeFileSync(join(root, 'artifacts', nextDigest, 'host.mjs'), '// build f');

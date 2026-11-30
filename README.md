@@ -191,6 +191,7 @@ See [docs/FEATURES.md](docs/FEATURES.md) for the complete capability table.
 | Sign-in missing or expired | Run `agy acp --login` on the agent host, then retry. |
 | A quota notice did not schedule a retry | Run `bb provider-retry explain <thread-id>`. Provider Retry skips resets beyond its `maximumWait` setting (6 hours by default) and notices without a reset time. |
 | Switched accounts via interactive `/login` | Run `bb antigravity-plus reload-auth` (or re-run `agy acp --login`) so loaded workers and usage caches pick up the new account. |
+| `Cannot find module .../plugin-host-artifacts/antigravity-plus/.../host.mjs` after a plugin upgrade | Threads started on `v0.2.11` or earlier (or left idle for over 30 days on an older build) can still point at an artifact directory BB removed on upgrade. Stop and resume the affected thread (`bb thread stop <thread-id>`, then send a message) or restart BB to move it onto the reload-safe `v0.2.12+` bridge. Conversation history stays intact. |
 | Need to isolate proxy behavior | Set `BB_AGY_ACP_PROXY=0` to connect directly to `agy acp` and compare. |
 
 <details>
