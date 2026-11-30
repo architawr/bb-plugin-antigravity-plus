@@ -25,7 +25,7 @@ Requires Node.js 22.18+ or Node.js 24 and a local `bb` CLI for type/build checks
 npm ci --ignore-scripts
 bb plugin types --check .
 npm run check
-TEST_HOME="$(mktemp -d)" && HOME="$TEST_HOME" npm test && test ! -e "$TEST_HOME/.bb" && rm -rf "$TEST_HOME"
+TEST_HOME="$(mktemp -d)" && env -u BB_ANTIGRAVITY_TASK_STATE_DIR HOME="$TEST_HOME" USERPROFILE="$TEST_HOME" npm test && test ! -e "$TEST_HOME/.bb" && rm -rf "$TEST_HOME"
 npm run build
 npm run check:release
 ```

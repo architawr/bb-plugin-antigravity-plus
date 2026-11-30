@@ -372,8 +372,8 @@ export interface AntigravityUsageSourceOptions {
 export function registerAntigravityUsageSource(
   bb: BbPluginApi,
   options?: AntigravityUsageSourceOptions,
-): { clearCache(hostId?: string): void } {
-  if (!bb.rpc || !bb.sdk) return { clearCache() {} };
+): { clearCache(hostId?: string): void; cachedResourceCount(): number } {
+  if (!bb.rpc || !bb.sdk) return { clearCache() {}, cachedResourceCount: () => 0 };
 
   type CachedObservation = z.infer<typeof getResourceOutputSchema>;
   interface ResourceCacheEntry {
@@ -622,6 +622,7 @@ export function registerAntigravityUsageSource(
   });
 
   return {
+    cachedResourceCount: () => cache.size,
     clearCache(hostId?: string) {
       if (disposed) return;
       if (!hostId) {

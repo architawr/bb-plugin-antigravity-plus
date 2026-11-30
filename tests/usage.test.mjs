@@ -416,3 +416,40 @@ test('keeps healthy hosts visible and preserves cache when one host lookup fails
   assert.equal((await getResource({ resourceId: host2Id, refresh: false })).usage.status, 'ok');
   assert.equal(host2Collections, 2);
 });
+
+test('a late-resolving usage fetch after dispose does not repopulate the cache', async () => {
+  let handlers;
+  let disposeHook;
+  let releaseFetch;
+  const fetchStarted = new Promise(resolve => { releaseFetch = resolve; });
+  let resolveUsage;
+  const usagePending = new Promise(resolve => { resolveUsage = resolve; });
+  const bb = {
+    pluginId: 'antigravity-plus',
+    onDispose(fn) { disposeHook = fn; },
+    rpc: { register(_contract, registered) { handlers = registered; } },
+    sdk: {
+      hosts: {
+        list: async () => [{ id: 'host_1', name: 'Mac', status: 'connected' }],
+        get: async () => ({ id: 'host_1', name: 'Mac', status: 'connected' }),
+      },
+      providers: {
+        list: async () => [{ id: 'antigravity-plus', pluginId: 'antigravity-plus', displayName: 'Antigravity Provider +' }],
+      },
+      system: {
+        usageLimits: async () => {
+          releaseFetch();
+          return usagePending;
+        },
+      },
+    },
+  };
+  const source = registerAntigravityUsageSource(bb);
+  const resourceId = JSON.stringify(['host_1', 'antigravity-plus']);
+  const inflight = handlers['provider-usage.v1.getResource']({ resourceId, refresh: true });
+  await fetchStarted;
+  disposeHook();
+  resolveUsage({ 'antigravity-plus': normalizeAntigravityUsageOutput(SAMPLE_USAGE_JSON).usage });
+  await inflight;
+  assert.equal(source.cachedResourceCount(), 0);
+});

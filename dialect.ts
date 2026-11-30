@@ -111,7 +111,6 @@ export function applyThreadCommandDescriptionMessage(
         delta.presentation.detail === truncatePresentationDetail(delta.item.command)
       ) {
         delta.presentation.title = delta.item.command;
-
         delete delta.presentation.detail;
         modified = true;
       }

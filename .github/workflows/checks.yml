@@ -28,7 +28,14 @@ jobs:
           ISO_HOME=$(mktemp -d "$RUNNER_TEMP/antigravity-test-home.XXXXXX")
           env -u BB_ANTIGRAVITY_TASK_STATE_DIR HOME="$ISO_HOME" USERPROFILE="$ISO_HOME" npm test
           test ! -e "$ISO_HOME/.bb"
-      - run: git diff --check
+      - name: Check whitespace on committed changes
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.event.pull_request.base.sha }}" ]; then
+            git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+            git diff --check "${{ github.event.pull_request.base.sha }}..HEAD"
+          else
+            git show --check --format="" HEAD
+          fi
       - run: npm run check:release
       - run: npm audit --audit-level=low
       - run: npm pack --dry-run --ignore-scripts

@@ -83,13 +83,18 @@ export class BoundedMap<K, V> extends Map<K, V> {
 
   constructor(maxSize: number) {
     super();
-    this.maxSize = Number.isSafeInteger(maxSize) ? Math.max(1, maxSize) : 1;
+    if (!Number.isSafeInteger(maxSize) || maxSize < 1) {
+      throw new RangeError("BoundedMap maxSize must be a positive safe integer");
+    }
+    this.maxSize = maxSize;
   }
 
-  override get(key: K): V | undefined {
-    const value = super.get(key);
-    if (super.delete(key)) super.set(key, value as V);
-    return value;
+  touch(key: K): boolean {
+    if (!super.has(key)) return false;
+    const value = super.get(key) as V;
+    super.delete(key);
+    super.set(key, value);
+    return true;
   }
 
   override set(key: K, value: V): this {
@@ -108,10 +113,13 @@ export class BoundedSet<T> extends Set<T> {
 
   constructor(maxSize: number) {
     super();
-    this.maxSize = Number.isSafeInteger(maxSize) ? Math.max(1, maxSize) : 1;
+    if (!Number.isSafeInteger(maxSize) || maxSize < 1) {
+      throw new RangeError("BoundedSet maxSize must be a positive safe integer");
+    }
+    this.maxSize = maxSize;
   }
 
-  override has(value: T): boolean {
+  touch(value: T): boolean {
     if (!super.delete(value)) return false;
     super.add(value);
     return true;

@@ -387,9 +387,10 @@ function stripComments(source) {
     (_, literal) => literal ?? " ");
 }
 
-for (const file of readdirSync(ROOT).filter(name => name.endsWith(".ts"))) {
+for (const file of readdirSync(ROOT).filter(name => /\.(?:ts|tsx)$/.test(name))) {
   const source = stripComments(readUtf8(file));
   const shell = /(?:\bshell|["']shell["'])\s*:\s*true\b/.test(source);
+  const shellCommand = /\b(?:spawn|spawnSync|execFile|execFileSync)\s*\(\s*["'](?:\/(?:usr\/)?bin\/)?(?:sh|bash|zsh|cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh)["']\s*,\s*\[\s*["'](?:-c|\/c)["']/i.test(source);
   // SQLite and RegExp also have an exec method. Match direct calls and child_process imports.
   const exec = /(?<![.\w$])(?:exec|execSync)\s*\((?![^()\n]*\)\s*:)/.test(source) ||
     /import\s*\{[^}]*\b(?:exec|execSync)\b[^}]*\}\s*from\s*["'](?:node:)?child_process["']/.test(source);
@@ -399,7 +400,7 @@ for (const file of readdirSync(ROOT).filter(name => name.endsWith(".ts"))) {
     const escaped = name.replaceAll("$", "\\$");
     return new RegExp(`\\b${escaped}\\s*\\.\\s*(?:exec|execSync)\\s*\\(`).test(source);
   });
-  if (shell || exec || namespaceCalls) fail(`${file} uses shell-enabled subprocess syntax`);
+  if (shell || shellCommand || exec || namespaceCalls) fail(`${file} uses shell-enabled subprocess syntax`);
 }
 
 // 7. Package tarball hygiene

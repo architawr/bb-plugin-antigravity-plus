@@ -601,6 +601,46 @@ function handleMaintenanceRequest(maintenanceRequest: NonNullable<ReturnType<typ
   }
 }
 
+function snapshotThreadPolicy(threadId: string) {
+  return {
+    threadId,
+    hadAutoApprove: autoApproveThreads.has(threadId),
+    autoApprove: autoApproveThreads.get(threadId),
+    hadPromptOnSandboxEscape: promptOnSandboxEscapeThreads.has(threadId),
+    promptOnSandboxEscape: promptOnSandboxEscapeThreads.get(threadId),
+    hadCommandDescriptions: commandDescriptionsThreads.has(threadId),
+    commandDescriptions: commandDescriptionsThreads.get(threadId),
+    hadCwd: threadCwds.has(threadId),
+    cwd: threadCwds.get(threadId),
+    hadNativeAutoOffered: nativeAutoOffered.has(threadId),
+    hadNativeAutoWarned: nativeAutoWarned.has(threadId),
+    subagent: subagentController.snapshotThread(threadId),
+  };
+}
+
+function restoreThreadPolicy(snapshot: ReturnType<typeof snapshotThreadPolicy>): void {
+  const { threadId } = snapshot;
+  if (snapshot.hadAutoApprove && snapshot.autoApprove !== undefined) autoApproveThreads.set(threadId, snapshot.autoApprove);
+  else autoApproveThreads.delete(threadId);
+  if (snapshot.hadPromptOnSandboxEscape && snapshot.promptOnSandboxEscape !== undefined) {
+    promptOnSandboxEscapeThreads.set(threadId, snapshot.promptOnSandboxEscape);
+  } else {
+    promptOnSandboxEscapeThreads.delete(threadId);
+  }
+  if (snapshot.hadCommandDescriptions && snapshot.commandDescriptions !== undefined) {
+    commandDescriptionsThreads.set(threadId, snapshot.commandDescriptions);
+  } else {
+    commandDescriptionsThreads.delete(threadId);
+  }
+  if (snapshot.hadCwd && snapshot.cwd !== undefined) threadCwds.set(threadId, snapshot.cwd);
+  else threadCwds.delete(threadId);
+  if (snapshot.hadNativeAutoOffered) nativeAutoOffered.add(threadId);
+  else nativeAutoOffered.delete(threadId);
+  if (snapshot.hadNativeAutoWarned) nativeAutoWarned.add(threadId);
+  else nativeAutoWarned.delete(threadId);
+  subagentController.restoreThread(snapshot.subagent);
+}
+
 export const experimental_providerBridge = {
   ...experimental_acpProviderBridge,
   start(context?: { dataDir?: string }) {
@@ -638,15 +678,17 @@ export const experimental_providerBridge = {
     const request = parsed as { id?: unknown; method?: unknown; params?: { threadId?: unknown } } | null;
     const id = request?.id;
     const hasRequestId = typeof id === "string" || typeof id === "number";
+    const threadId = typeof request?.params?.threadId === "string" ? request.params.threadId : undefined;
+    let policySnapshot: ReturnType<typeof snapshotThreadPolicy> | null = null;
     try {
-      // Enrichment must finish before we persist the instructions a new worker will read.
+      // Phase 2: pure enrichment. Policy maps stay untouched until the request is accepted.
       const defaults = applyAntigravityDefaults(line, parsed);
-      const enriched = subagentController.rememberAndTransformRequest(defaults.line, defaults.parsed).parsed;
-      rememberApprovalSetting(enriched);
+      const preparedSubagent = subagentController.prepareRequest(defaults.line, defaults.parsed);
+      const enriched = preparedSubagent.parsed;
       const maintenanceRequest = parseMaintenanceRequest(enriched);
       if (maintenanceRequest) return handleMaintenanceRequest(maintenanceRequest);
 
-      // Stage the launch and forward the final JSON-RPC request to the SDK.
+      // Phase 3: stage the launch, then commit policy and forward to the SDK.
       const coordinator = getSessionInstructions();
       resolveAntigravityLaunchSpec(enriched, { hostFile, stateDir: proxyStateDir, hostCacheDir: proxyHostCacheDir });
       const sessionError = coordinator.handleInboundRequest(enriched, proxyStateDir);
@@ -655,24 +697,28 @@ export const experimental_providerBridge = {
         coordinator.rollbackPending(sessionError.id, proxyStateDir);
         return writeRequestError(sessionError);
       }
-      const threadId = request?.params?.threadId;
-      if (typeof threadId === "string") {
+      const outboundLine = mapPromptMode(
+        enriched === null ? line : JSON.stringify(enriched),
+        enriched,
+        threadId !== undefined && nativeAutoOffered.has(threadId),
+      );
+      policySnapshot = threadId !== undefined ? snapshotThreadPolicy(threadId) : null;
+      preparedSubagent.commit();
+      rememberApprovalSetting(enriched);
+      if (threadId !== undefined) {
         if (request?.method === "thread/stop") notifyThreadLifecycle("onThreadStop", threadId);
         if (request?.method === "thread/discard") notifyThreadLifecycle("onThreadDiscard", threadId);
       }
       getAutoCompactionTracker().handleInboundRequest(enriched);
       const closeDeltas = getBackgroundTaskTracker().handleInboundRequest(enriched);
-      if (closeDeltas.length > 0 && typeof threadId === "string") {
+      if (closeDeltas.length > 0 && threadId !== undefined) {
         const write = rawStdoutWrite ?? process.stdout.write.bind(process.stdout);
         write(`${JSON.stringify({ jsonrpc: "2.0", method: "thread/delta", params: { threadId, deltas: closeDeltas } })}\n`);
       }
       warnIfNativeAutoUnavailable(enriched);
-      experimental_acpProviderBridge.handleLine(mapPromptMode(
-        enriched === null ? line : JSON.stringify(enriched),
-        enriched,
-        typeof threadId === "string" && nativeAutoOffered.has(threadId),
-      ));
+      experimental_acpProviderBridge.handleLine(outboundLine);
     } catch (error) {
+      if (policySnapshot) restoreThreadPolicy(policySnapshot);
       if (!hasRequestId) throw error;
       profile.rollbackPending(id);
       sessionInstructions?.rollbackPending(id, proxyStateDir);

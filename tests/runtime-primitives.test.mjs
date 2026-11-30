@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, lstatSync, lutimesSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, lutimesSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { atomicWriteFile, BoundedMap, BoundedSet, sanitizeSubprocessEnv, withFileLock } from '../runtime-primitives.ts';
@@ -48,23 +48,48 @@ test('lock eviction uses the symlink age independently of its target and release
   utimesSync(lock, old, old);
   assert.equal(withFileLock(lock, () => 42), 42);
   assert.equal(existsSync(lock), false);
+
+  // Release must not unlink a lockfile that another owner replaced mid-callback.
+  withFileLock(lock, () => {
+    unlinkSync(lock);
+    writeFileSync(lock, 'next-owner');
+  });
+  assert.equal(readFileSync(lock, 'utf8'), 'next-owner');
 });
 
-test('bounded collections refresh recency on read, add, and update', () => {
+test('bounded collections keep reads non-mutating, promote on touch/write, and reject invalid sizes', () => {
   const map = new BoundedMap(2).set(undefined, 'old').set('one', 'one');
   assert.equal(map.get(undefined), 'old');
+  // get() does not promote recency, so setting 'two' evicts the oldest key (undefined).
   map.set('two', 'two');
-  assert.deepEqual([...map.keys()], [undefined, 'two']);
-  map.set(undefined, 'new').set('three', 'three');
-  assert.deepEqual([...map], [[undefined, 'new'], ['three', 'three']]);
+  assert.deepEqual([...map.keys()], ['one', 'two']);
+  assert.equal(map.touch('one'), true);
+  assert.equal(map.touch('missing'), false);
+  map.set('three', 'three');
+  assert.deepEqual([...map], [['one', 'one'], ['three', 'three']]);
+  map.set('one', 'updated').set('four', 'four');
+  assert.deepEqual([...map], [['one', 'updated'], ['four', 'four']]);
 
   const set = new BoundedSet(2).add('one').add('two');
-  assert.ok(set.has('one'));
+  // Calling has() while iterating must terminate and not mutate insertion order.
+  const visited = [];
+  for (const item of set) {
+    assert.equal(set.has(item), true);
+    visited.push(item);
+    assert.ok(visited.length <= 2, 'for..of with has() must not loop');
+  }
+  assert.deepEqual(visited, ['one', 'two']);
+  assert.equal(set.touch('one'), true);
+  assert.equal(set.touch('missing'), false);
   set.add('three');
   assert.deepEqual([...set], ['one', 'three']);
   set.add('one').add('four');
   assert.deepEqual([...set], ['one', 'four']);
-  assert.deepEqual([...new BoundedSet(0).add('one').add('two')], ['two']);
+
+  for (const invalid of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => new BoundedMap(invalid), RangeError);
+    assert.throws(() => new BoundedSet(invalid), RangeError);
+  }
 });
 
 test('subprocess environment drops the Electron flag and nonstrings from a copy', () => {

@@ -105,7 +105,202 @@ test('unreadable and corrupt pending launches reject session/new and remove the 
     assert.match(stderr, /requiring session restore/);
     assert.throws(() => lstatSync(file), { code: 'ENOENT' });
   }
+  // Forward-compatible extra keys on version 1 do not lock out an older proxy.
+  writeFileSync(file, JSON.stringify({ version: 1, instructions: 'Keep.', futureField: 123 }));
   assert.ok(requestNewSession().reply.result?.sessionId);
+  assert.throws(() => lstatSync(file), { code: 'ENOENT' });
+  assert.ok(requestNewSession().reply.result?.sessionId);
+});
+
+test('refused or throwing host requests do not stage approval or subagent policy', posix, t => {
+  const { root, env, stateDir } = setupFakeAgy(t, recorder);
+  const script = `
+import assert from 'node:assert/strict';
+import { experimental_providerBridge as bridge, interceptApproval } from './host.ts';
+import { experimental_acpProviderBridge as sdkBridge } from '@get-bb/plugin-sdk/provider-bridge/acp';
+
+const cwd = process.argv[1];
+const dataDir = process.argv[2];
+const out = [];
+const replies = [];
+const origWrite = process.stdout.write.bind(process.stdout);
+process.stdout.write = chunk => {
+  for (const line of String(chunk).split('\\n').filter(Boolean)) out.push(JSON.parse(line));
+  return true;
+};
+
+const approval = (threadId, id) => JSON.stringify({
+  jsonrpc: '2.0', id, method: 'interaction/request',
+  params: {
+    threadId,
+    payload: {
+      kind: 'approval',
+      reason: 'Run ls',
+      availableDecisions: ['allow_once', 'deny'],
+      subject: { kind: 'command', itemId: 'cmd-1', command: 'ls', actions: [], cwd, sessionGrant: null },
+    },
+  },
+});
+const subagentApproval = (threadId, id) => JSON.stringify({
+  jsonrpc: '2.0', id, method: 'interaction/request',
+  params: {
+    threadId,
+    payload: {
+      kind: 'approval',
+      reason: 'Spawn helper',
+      availableDecisions: ['allow_once', 'deny'],
+      subject: {
+        kind: 'tool_use', itemId: 'sub-1', tool: 'invoke_subagent',
+        presentation: { icon: { glyph: 'Bot' }, label: { pending: 'Running subagent', completed: 'Ran subagent' } },
+      },
+    },
+  },
+});
+
+bridge.start({ dataDir });
+const origForward = sdkBridge.handleLine;
+sdkBridge.handleLine = line => replies.push(JSON.parse(line));
+
+// 1. Refused request (BB_AGY_ACP_PROXY=0 with auth-epoch marker) must not turn on autoApprove or subagentsDisabled.
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 1, method: 'thread/resume',
+  params: {
+    threadId: 'thr-refused', providerThreadId: 'sess-refused', cwd, instructionMode: 'append',
+    options: {
+      permissionMode: 'accept-edits', permissionScope: 'workspace', approvalReviewer: 'user', permissionEscalation: 'ask',
+      envVars: { BB_AGY_ACP_PROXY: '0', BB_ANTIGRAVITY_AUTH_EPOCH: 'epoch-1' },
+      providerOptions: {
+        autoApprove: true, subagentsDisabled: true,
+        acpLaunchSpec: { displayName: 'Fake', command: 'agy', args: ['acp'] },
+      },
+    },
+  },
+}));
+assert.ok(out.some(m => m.id === 1 && m.error), 'refused resume must emit JSON-RPC error');
+assert.equal(interceptApproval(approval('thr-refused', 101)), false, 'refused resume must not enable autoApprove');
+assert.equal(interceptApproval(subagentApproval('thr-refused', 102)), false, 'refused resume must not disable subagents');
+
+// 2. Throw after commit during SDK forwarding must roll back approval and subagent policy.
+sdkBridge.handleLine = () => { throw new Error('Simulated forward throw'); };
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 2, method: 'thread/resume',
+  params: {
+    threadId: 'thr-throw', providerThreadId: 'sess-throw', cwd, instructionMode: 'append',
+    options: {
+      permissionMode: 'accept-edits', permissionScope: 'workspace', approvalReviewer: 'user', permissionEscalation: 'ask',
+      providerOptions: {
+        autoApprove: true, subagentsDisabled: true,
+        acpLaunchSpec: { displayName: 'Fake', command: 'agy', args: ['acp'] },
+      },
+    },
+  },
+}));
+sdkBridge.handleLine = line => replies.push(JSON.parse(line));
+assert.ok(out.some(m => m.id === 2 && m.error?.message === 'Simulated forward throw'));
+assert.equal(interceptApproval(approval('thr-throw', 201)), false, 'throwing resume must roll back autoApprove');
+assert.equal(interceptApproval(subagentApproval('thr-throw', 202)), false, 'throwing resume must roll back subagentsDisabled');
+
+// 3. Accepted thread/start enables policy; a later throwing turn/start restores prior policy; session.ended clears it.
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 3, method: 'thread/start',
+  params: {
+    threadId: 'thr-live', cwd, instructionMode: 'append',
+    options: {
+      permissionMode: 'accept-edits', permissionScope: 'workspace', approvalReviewer: 'user', permissionEscalation: 'ask',
+      providerOptions: {
+        autoApprove: true, subagentsDisabled: true,
+        acpLaunchSpec: { displayName: 'Fake', command: 'agy', args: ['acp'] },
+      },
+    },
+  },
+}));
+replies.length = 0;
+assert.equal(interceptApproval(approval('thr-live', 301)), true, 'accepted thread/start enables autoApprove');
+assert.equal(interceptApproval(subagentApproval('thr-live', 302)), true, 'accepted thread/start disables subagents');
+await Promise.resolve();
+assert.equal(replies.find(m => m.id === 301)?.result?.decision, 'allow_once');
+assert.equal(replies.find(m => m.id === 302)?.result?.decision, 'deny');
+
+sdkBridge.handleLine = () => { throw new Error('Turn forward throw'); };
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 31, method: 'turn/start',
+  params: {
+    threadId: 'thr-live', providerThreadId: 'sess-live', clientRequestId: 'creq_throw_1',
+    input: [{ type: 'text', text: 'hi' }],
+    options: {
+      permissionMode: 'accept-edits', permissionScope: 'workspace', approvalReviewer: 'user', permissionEscalation: 'ask',
+      providerOptions: { autoApprove: false, subagentsDisabled: false },
+    },
+  },
+}));
+sdkBridge.handleLine = line => replies.push(JSON.parse(line));
+replies.length = 0;
+assert.equal(interceptApproval(approval('thr-live', 303)), true, 'throwing turn/start preserves prior autoApprove');
+assert.equal(interceptApproval(subagentApproval('thr-live', 304)), true, 'throwing turn/start preserves prior subagentsDisabled');
+await Promise.resolve();
+assert.equal(replies.find(m => m.id === 304)?.result?.decision, 'deny');
+
+process.stdout.write(JSON.stringify({
+  jsonrpc: '2.0', method: 'thread/delta',
+  params: { threadId: 'thr-live', deltas: [{ kind: 'session.ended' }] },
+}) + '\\n');
+assert.equal(interceptApproval(approval('thr-live', 305)), false, 'session.ended clears autoApprove');
+assert.equal(interceptApproval(subagentApproval('thr-live', 306)), false, 'session.ended clears active subagent thread state');
+
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 4, method: 'thread/start',
+  params: {
+    threadId: 'thr-close', cwd, instructionMode: 'append',
+    options: {
+      permissionMode: 'accept-edits', permissionScope: 'workspace', approvalReviewer: 'user', permissionEscalation: 'ask',
+      providerOptions: {
+        autoApprove: true,
+        acpLaunchSpec: { displayName: 'Fake', command: 'agy', args: ['acp'] },
+      },
+    },
+  },
+}));
+assert.equal(interceptApproval(approval('thr-close', 401)), true);
+process.stdout.write(JSON.stringify({
+  jsonrpc: '2.0', method: 'thread/delta',
+  params: {
+    threadId: 'thr-close',
+    deltas: [
+      { kind: 'turn.open' },
+      { kind: 'item.textDelta', key: { channel: 'assistant' }, channel: 'agentMessage', text: '⚠ Individual quota reached. Resets in 2h.' },
+      { kind: 'item.textClose', key: { channel: 'assistant' }, channel: 'agentMessage' },
+      { kind: 'turn.boundary', status: 'completed', claimIfIdle: true },
+    ],
+  },
+}) + '\\n');
+bridge.onClose();
+assert.equal(interceptApproval(approval('thr-close', 402)), false, 'onClose disposes thread policy state');
+const beforeAfterClose = out.length;
+process.stdout.write(JSON.stringify({
+  jsonrpc: '2.0', method: 'thread/delta',
+  params: {
+    threadId: 'thr-close',
+    deltas: [
+      { kind: 'turn.open' },
+      { kind: 'item.textDelta', key: { channel: 'assistant' }, channel: 'agentMessage', text: 'Recovered.' },
+      { kind: 'item.textClose', key: { channel: 'assistant' }, channel: 'agentMessage' },
+      { kind: 'turn.boundary', status: 'completed', claimIfIdle: true },
+    ],
+  },
+}) + '\\n');
+const afterCloseDeltas = out.slice(beforeAfterClose).flatMap(m => m.params?.deltas ?? []);
+assert.equal(afterCloseDeltas.some(d => d.kind === 'provider.rateLimits'), false, 'onClose must dispose quotaLimits tracker');
+sdkBridge.handleLine = origForward;
+origWrite('OK\\n');
+`;
+  const result = spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', script, root, stateDir], {
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
+    env,
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.match(result.stdout, /OK/);
 });
 
 test('maintenance RPCs use the configured agy without ELECTRON_RUN_AS_NODE and only plan updates', posix, async t => {

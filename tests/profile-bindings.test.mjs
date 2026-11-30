@@ -231,3 +231,31 @@ test('notification-form stop and discard release pending requests and discard dr
   assert.equal(bindings.handleRequest(message('thread/start', 4)), undefined);
   bindings.dispose();
 });
+
+test('session/replaced persistence errors format defined and omitted reasons cleanly', t => {
+  const { stateDir } = setup(t);
+  mkdirSync(stateDir, { recursive: true });
+  const path = join(stateDir, 'profile-bindings.json');
+  writeFileSync(path, '{corrupt json');
+  const bindings = createProfileBindings(path);
+
+  const withoutReason = {
+    jsonrpc: '2.0',
+    method: 'session/replaced',
+    params: { threadId: 'thr-1', providerThreadId: 'sess-new' },
+  };
+  assert.equal(bindings.processStdoutMessage(withoutReason), true);
+  assert.equal(withoutReason.params.showRuntimeNote, true);
+  assert.ok(!withoutReason.params.reason.includes('undefined'), withoutReason.params.reason);
+  assert.match(withoutReason.params.reason, /Could not read or save/);
+
+  const withReason = {
+    jsonrpc: '2.0',
+    method: 'session/replaced',
+    params: { threadId: 'thr-1', providerThreadId: 'sess-new', reason: 'Account switched.' },
+  };
+  assert.equal(bindings.processStdoutMessage(withReason), true);
+  assert.equal(withReason.params.showRuntimeNote, true);
+  assert.match(withReason.params.reason, /^Account switched\. Could not read or save/);
+  bindings.dispose();
+});

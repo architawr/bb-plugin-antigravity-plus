@@ -41,16 +41,30 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
     if (isSubagentsDisabled(threadId)) releasedDisabledThreads.add(threadId);
     threads.delete(threadId);
   }
-  function rememberAndTransformRequest(line: string, parsed?: unknown): { line: string; parsed: unknown; providerSubagentsEnabled: boolean } {
-    if (parsed === undefined) { try { parsed = JSON.parse(line); } catch { return { line, parsed: null, providerSubagentsEnabled: true }; } }
+  function snapshotThread(threadId: string) {
+    return {
+      threadId,
+      hadEnabled: threads.has(threadId),
+      enabled: threads.get(threadId),
+      wasReleasedDisabled: releasedDisabledThreads.has(threadId),
+    };
+  }
+  function restoreThread(snapshot: ReturnType<typeof snapshotThread>): void {
+    if (snapshot.hadEnabled && snapshot.enabled !== undefined) threads.set(snapshot.threadId, snapshot.enabled);
+    else threads.delete(snapshot.threadId);
+    if (snapshot.wasReleasedDisabled) releasedDisabledThreads.add(snapshot.threadId);
+    else releasedDisabledThreads.delete(snapshot.threadId);
+  }
+  function prepareRequest(line: string, parsed?: unknown): { line: string; parsed: unknown; providerSubagentsEnabled: boolean; commit: () => void } {
+    const noop = () => {};
+    if (parsed === undefined) { try { parsed = JSON.parse(line); } catch { return { line, parsed: null, providerSubagentsEnabled: true, commit: noop }; } }
     const request = record(parsed);
     const params = record(request?.params);
     const threadId = params?.threadId;
-    if (typeof threadId !== "string") return { line, parsed, providerSubagentsEnabled: true };
+    if (typeof threadId !== "string") return { line, parsed, providerSubagentsEnabled: true, commit: noop };
     if (request?.method === "thread/stop" || request?.method === "thread/discard") {
-      if (request.method === "thread/stop") onThreadStop(threadId);
-      else clearThread(threadId);
-      return { line, parsed, providerSubagentsEnabled: true };
+      const commit = request.method === "thread/stop" ? () => onThreadStop(threadId) : () => clearThread(threadId);
+      return { line, parsed, providerSubagentsEnabled: true, commit };
     }
     const method = request?.method;
     const isTurnOrFork =
@@ -59,7 +73,7 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
       method === "thread/fork" ||
       method === "turn/start" ||
       method === "turn/steer";
-    if (!isTurnOrFork) return { line, parsed, providerSubagentsEnabled: !isSubagentsDisabled(threadId) };
+    if (!isTurnOrFork) return { line, parsed, providerSubagentsEnabled: !isSubagentsDisabled(threadId), commit: noop };
     const schema = method === "thread/start" ? threadStartParamsSchema : method === "thread/resume" ? threadResumeParamsSchema : method === "turn/start" ? turnStartParamsSchema : undefined;
     const validated = schema?.safeParse(params);
     const requestOptions = record(validated?.success ? validated.data.options : params?.options);
@@ -68,13 +82,20 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
       : method === "thread/resume" && releasedDisabledThreads.has(threadId) ? false
       : undefined;
     const enabled = resolveProviderSubagentsEnabled(record(requestOptions?.providerOptions), previous);
-    releasedDisabledThreads.delete(threadId);
-    threads.set(threadId, enabled);
-    if (enabled) return { line, parsed, providerSubagentsEnabled: enabled };
+    const commit = () => {
+      releasedDisabledThreads.delete(threadId);
+      threads.set(threadId, enabled);
+    };
+    if (enabled) return { line, parsed, providerSubagentsEnabled: enabled, commit };
     const originalOptions = record(params?.options) ?? {};
     const instructions = mergeSubagentInstructions(typeof originalOptions.instructions === "string" ? originalOptions.instructions : undefined, false);
     const transformed = { ...request, params: { ...params, options: { ...originalOptions, instructions } } };
-    return { line: JSON.stringify(transformed), parsed: transformed, providerSubagentsEnabled: enabled };
+    return { line: JSON.stringify(transformed), parsed: transformed, providerSubagentsEnabled: enabled, commit };
+  }
+  function rememberAndTransformRequest(line: string, parsed?: unknown): { line: string; parsed: unknown; providerSubagentsEnabled: boolean } {
+    const prepared = prepareRequest(line, parsed);
+    prepared.commit();
+    return { line: prepared.line, parsed: prepared.parsed, providerSubagentsEnabled: prepared.providerSubagentsEnabled };
   }
   function isSubagentApprovalForDisabledThread(message: unknown): boolean {
     const m = record(message), params = record(m?.params), payload = record(params?.payload), subject = record(payload?.subject);
@@ -96,7 +117,7 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
     options.replyToBridge(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { decision: "deny", grantedPermissions: null } }));
     return true;
   }
-  return { rememberAndTransformRequest, isSubagentsDisabled, isSubagentApprovalForDisabledThread, isBlockedSubagentApproval, interceptSubagentApproval, interceptSubagentApprovalMessage, clearThread,
+  return { prepareRequest, rememberAndTransformRequest, snapshotThread, restoreThread, isSubagentsDisabled, isSubagentApprovalForDisabledThread, isBlockedSubagentApproval, interceptSubagentApproval, interceptSubagentApprovalMessage, clearThread,
     onThreadStop, onThreadDiscard: clearThread, onSessionEnded: onThreadStop,
     dispose() {
       threads.clear();

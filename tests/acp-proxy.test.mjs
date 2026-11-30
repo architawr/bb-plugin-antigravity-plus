@@ -1545,3 +1545,39 @@ test('touchProxyHostCopy refreshes stale cached proxy copies, throttles recent o
     assert.equal(lstatSync(nonDigestCopy).mtimeMs, beforePlain, 'symlink target must not be touched');
   }
 });
+
+test('AgyAcpProxy unblocks and drains queued client lines even when an internal response handler throws', () => {
+  const toAgent = [];
+  const toClient = [];
+  let failNextClientWrite = false;
+  const proxy = new AgyAcpProxy({
+    store: new Map(),
+    toAgent: raw => toAgent.push(JSON.parse(raw)),
+    toClient: raw => {
+      if (failNextClientWrite) {
+        failNextClientWrite = false;
+        throw new Error('simulated toClient failure');
+      }
+      toClient.push(JSON.parse(raw));
+    },
+    fork: () => 'forked-1',
+  });
+
+  proxy.fromClient(line({ id: 1, method: 'initialize', params: {} }));
+  proxy.fromAgent(line({ id: 1, result: { agentCapabilities: {} } }));
+  proxy.fromClient(line({ id: 2, method: 'session/fork', params: { sessionId: 'src-1', cwd: '/w' } }));
+  const internalResume = toAgent.at(-1);
+  assert.equal(internalResume.method, 'session/resume');
+
+  // Queue a subsequent client line while the internal resume request blocks the proxy.
+  proxy.fromClient(line({ id: 3, method: 'session/prompt', params: { sessionId: 'forked-1', prompt: [{ type: 'text', text: 'after fork' }] } }));
+  assert.equal(toAgent.some(m => m.id === 3), false, 'line must stay queued while blocked');
+
+  failNextClientWrite = true;
+  assert.throws(
+    () => proxy.fromAgent(line({ id: internalResume.id, result: { sessionId: 'forked-1' } })),
+    /simulated toClient failure/,
+  );
+  assert.equal(toAgent.some(m => m.id === 3), true, 'finally block must decrement blocked and drain queued client lines');
+  assert.equal(toClient.some(m => m.id === internalResume.id), false, 'internal id must never leak to client');
+});

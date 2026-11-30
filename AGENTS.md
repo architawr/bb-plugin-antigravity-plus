@@ -24,7 +24,7 @@ resumes, forks, changes accounts, or shuts down.
   sanitization, and bounded collections. It imports only Node modules.
 - `host.ts` admits the original request, enriches options and instructions,
   then stages the launch before forwarding to the SDK. Roll back pending
-  admission and auth state if forwarding throws.
+  admission, auth state, and per-thread policy if forwarding throws.
 - Keep outbound order as `backgroundTasks`, `closeOpenAssistantStream`,
   `quotaLimits`, then `autoCompactionTracker`. The `ThreadLifecycle` registry
   handles teardown. The SDK pairs worker identity and reset when it opens a

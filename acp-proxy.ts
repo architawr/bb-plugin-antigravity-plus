@@ -169,7 +169,7 @@ function pendingInstructionsFile(stateDir: string | undefined, threadId: unknown
   return stateDir && isSafeProxyStateId(threadId) ? join(stateDir, PENDING_DIR_NAME, `${threadId}.json`) : undefined;
 }
 
-const pendingLaunchSchema = z.strictObject({
+const pendingLaunchSchema = z.object({
   version: z.literal(1),
   instructions: z.string().optional(),
   requireRestore: z.boolean().optional(),
@@ -984,15 +984,25 @@ export class AgyAcpProxy {
     const id = `${INTERNAL_ID_PREFIX}${++this.seq}`;
     this.blocked++;
     this.internal.set(id, response => {
-      onResponse(response);
-      this.blocked--;
-      this.drain();
+      try {
+        onResponse(response);
+      } finally {
+        this.blocked = Math.max(0, this.blocked - 1);
+        this.drain();
+      }
     });
     this.options.toAgent(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
   }
 
   private drain(): void {
-    while (this.blocked === 0 && this.queue.length > 0) this.fromClient(this.queue.shift()!);
+    while (this.blocked === 0 && this.queue.length > 0) {
+      const next = this.queue.shift()!;
+      try {
+        this.fromClient(next);
+      } catch (error) {
+        this.options.log?.(`could not process queued client line: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
   }
 }
 
@@ -1151,10 +1161,30 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
     ...(Database ? { fork: (sourceId: string) => forkAgyConversation(appDataDir, sourceId, Database, undefined, log) } : {}),
     log,
   });
+  const guardedClientMethods = new Set([
+    ...MCP_SESSION_METHODS,
+    "session/prompt",
+    "session/cancel",
+    "session/close",
+  ]);
   createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line => {
     try {
       proxy.fromClient(line);
     } catch {
+      const parsed = parse(line);
+      const guarded = pendingLaunch.requireRestore === true ||
+        (parsed !== undefined && guardedClientMethods.has(String(parsed.method ?? "")));
+      if (guarded) {
+        log("could not process guarded client line; failing closed");
+        if (parsed && isRequest(parsed)) {
+          toClient(JSON.stringify({
+            jsonrpc: "2.0",
+            id: parsed.id,
+            error: { code: -32000, message: "Antigravity ACP proxy failed to process the request." },
+          }));
+        }
+        return;
+      }
       log("could not process client line; forwarding it unchanged");
       child.stdin.write(`${line}\n`);
     }
@@ -1167,6 +1197,11 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
     try {
       proxy.fromAgent(line);
     } catch {
+      const parsed = parse(line);
+      if (typeof parsed?.id === "string" && parsed.id.startsWith(INTERNAL_ID_PREFIX)) {
+        log("could not process internal agent response; dropping it");
+        return;
+      }
       log("could not process agent line; forwarding it unchanged");
       toClient(line);
     }
