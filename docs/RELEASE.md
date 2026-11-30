@@ -9,7 +9,7 @@ This document defines the repeatable validation, release, and marketplace update
 1. **Typecheck, tests, and release gate:**
    - `npm ci --ignore-scripts`
    - `npm run check` (`tsc --noEmit`)
-   - `npm test` uses an isolated `HOME` at `$RUNNER_TEMP/antigravity-test-home`. CI fails if the tests create `.bb` there.
+   - `npm test` uses an isolated `HOME` at `$RUNNER_TEMP/antigravity-test-home.*`. CI fails if the tests create `.bb` there.
    - `npm run check:release` (`scripts/check-release.mjs`), which enforces:
      - The SDK's `validatePluginProviderDeclaration` and `registerSettingDescriptors` accept the runtime provider declaration and settings.
      - Runtime setting keys in `server.ts` match `README.md`, `SECURITY.md`, and `skills/antigravity-plus/SKILL.md`, with no retired setting names left behind.
@@ -25,14 +25,14 @@ This document defines the repeatable validation, release, and marketplace update
 
 ## 2. Local pre-release checklist (before tagging `vX.Y.Z`)
 
-Run these steps locally on a machine with BB and a signed-in `agy` CLI:
+Run these steps on a machine with BB. The live checks also require a signed-in `agy` CLI.
 
 1. **Sync BB SDK types and bump version (when cutting a new release):**
    ```sh
    bb plugin types .
    ```
    Update `version` in `package.json` (`scripts/smoke.mjs` reads `manifest.version` automatically), and update `range` in `docs/marketplace-entry.template.json` if crossing a major/minor floor.
-2. **Run the full local gate:**
+2. Run `npm run release:check` from a clean checkout to run the local preflight without changing Git or publishing. Add `-- --smoke` to include the signed-in CLI smoke check. To run the individual checks:
    ```sh
    bb plugin types --check .
    npm run check

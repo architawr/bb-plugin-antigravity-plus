@@ -56,7 +56,7 @@ test('host.handlers.readAuthStateStamp respects BB_ANTIGRAVITY_GEMINI_DIR and BB
       [
         '--experimental-strip-types',
         '-e',
-        'const { default: host } = await import("./host.ts"); console.log(JSON.stringify(await host.handlers.readAuthStateStamp({})));',
+        'const { experimental_createHostEntryHarness } = await import("@get-bb/plugin-sdk/testing/host"); const { default: host } = await import("./host.ts"); const harness = experimental_createHostEntryHarness(host); try { console.log(JSON.stringify(await harness.experimental_call("readAuthStateStamp", {}))); } finally { await harness.experimental_dispose(); }',
       ],
       {
         cwd: join(import.meta.dirname, '..'),

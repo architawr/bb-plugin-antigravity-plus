@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { registerSettingDescriptors, validatePluginProviderDeclaration } from "@get-bb/plugin-sdk/internal/host-policy";
-import plugin from "../server.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const BANNED_MARKETPLACE_WORDS =
@@ -18,6 +18,32 @@ function fail(message) {
 function readUtf8(relPath) {
   return readFileSync(join(ROOT, relPath), "utf8");
 }
+
+const importHome = mkdtempSync(join(tmpdir(), "agy-import-check-"));
+try {
+  const env = { ...process.env, HOME: importHome, USERPROFILE: importHome };
+  delete env.BB_ANTIGRAVITY_TASK_STATE_DIR;
+  const modules = [
+    "server", "host", "acp-proxy", "background-tasks", "profile-bindings", "usage",
+    "auto-compaction", "quota-limit", "runtime-primitives",
+  ];
+  execFileSync(process.execPath, [
+    "--experimental-strip-types", "--input-type=module", "-e",
+    `for (const name of ${JSON.stringify(modules)}) await import("./" + name + ".ts");`,
+  ], { cwd: ROOT, env, timeout: 5_000, killSignal: "SIGKILL", stdio: "pipe" });
+  if (existsSync(join(importHome, ".bb"))) fail("Importing runtime modules created .bb in the isolated home");
+} catch (error) {
+  fail(`Runtime import subprocess must exit cleanly within 5s (${error.code ?? error.status ?? error.signal})`);
+} finally {
+  rmSync(importHome, { recursive: true, force: true });
+}
+
+if (failures.length) {
+  for (const issue of failures) console.error(issue);
+  process.exit(1);
+}
+
+const { default: plugin } = await import("../server.ts");
 
 // 1. Runtime inspection of server.ts settings + provider registration + CLI + env contribution
 let definedSettings = {};
@@ -328,7 +354,13 @@ const trackedFiles = execFileSync("git", ["ls-files"], { cwd: ROOT, encoding: "u
   .split(/\r?\n/)
   .filter(Boolean);
 
-for (const rel of trackedFiles) {
+const agents = readUtf8("AGENTS.md");
+if (agents.includes("—")) fail("AGENTS.md contains an em dash");
+if (/(?:\/(?:Users|home)\/|[A-Za-z]:[\\/]Users[\\/])[^\s/\\]+/.test(agents)) {
+  fail("AGENTS.md contains a local home path");
+}
+
+for (const rel of new Set([...trackedFiles, "AGENTS.md"])) {
   if (/\.(png|jpg|jpeg|webp|svg|ico)$/i.test(rel) || rel === "package-lock.json" || rel === "scripts/check-release.mjs") {
     continue;
   }
@@ -344,6 +376,30 @@ for (const rel of trackedFiles) {
   if (/[a-zA-Z0-9._%+-]+@(?!users\.noreply\.github\.com|example\.com)[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/.test(content)) {
     fail(`Email address found in ${rel}`);
   }
+}
+
+if (execFileSync("git", ["ls-files", "dist/"], { cwd: ROOT, encoding: "utf8" }).trim()) {
+  fail("Build outputs under dist/ must stay out of Git");
+}
+
+function stripComments(source) {
+  return source.replace(/("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g,
+    (_, literal) => literal ?? " ");
+}
+
+for (const file of readdirSync(ROOT).filter(name => name.endsWith(".ts"))) {
+  const source = stripComments(readUtf8(file));
+  const shell = /(?:\bshell|["']shell["'])\s*:\s*true\b/.test(source);
+  // SQLite and RegExp also have an exec method. Match direct calls and child_process imports.
+  const exec = /(?<![.\w$])(?:exec|execSync)\s*\((?![^()\n]*\)\s*:)/.test(source) ||
+    /import\s*\{[^}]*\b(?:exec|execSync)\b[^}]*\}\s*from\s*["'](?:node:)?child_process["']/.test(source);
+  const namespaceCalls = [...source.matchAll(
+    /import\s+(?:\*\s+as\s+)?([\w$]+)\s+from\s*["'](?:node:)?child_process["']/g,
+  )].some(([, name]) => {
+    const escaped = name.replaceAll("$", "\\$");
+    return new RegExp(`\\b${escaped}\\s*\\.\\s*(?:exec|execSync)\\s*\\(`).test(source);
+  });
+  if (shell || exec || namespaceCalls) fail(`${file} uses shell-enabled subprocess syntax`);
 }
 
 // 7. Package tarball hygiene
@@ -405,7 +461,7 @@ for (const method of Object.keys(hostContract)) {
   }
 }
 for (const path of packedPaths) {
-  if (path.endsWith(".map") || path.startsWith(".env") || path.includes("scratch/")) {
+  if (path.endsWith(".map") || path.startsWith(".env") || path.includes("scratch/") || path === "scripts/release.mjs") {
     fail(`Disallowed file "${path}" included in npm pack output`);
   }
 }

@@ -3,13 +3,19 @@
 // Design notes: appends each received line to the file named in RECORD_FILE; answers only what the test needs.
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { createInterface } from 'node:readline';
-import { dirname, join } from 'node:path';
-import { resolveAgyAppDataDir } from '../agy-fork.ts';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { homedir } from 'node:os';
 
 const send = message => process.stdout.write(JSON.stringify(message) + '\n');
 const bridgeTest = Boolean(process.env.AGY_TEST_SPAWNS);
 const sessionId = bridgeTest ? '9a6a33d2-0afa-4caa-9e67-30de71f632d5' : 'rec-session';
-const appDataDir = resolveAgyAppDataDir(process.argv.slice(2));
+function flag(name, fallback) {
+  const index = process.argv.indexOf(name, 2);
+  return (index >= 0 ? process.argv[index + 1] : undefined) ?? fallback;
+}
+const geminiDir = resolve(homedir(), flag('--gemini-dir', '.gemini'));
+const appData = flag('--app-data-dir', 'antigravity-cli');
+const appDataDir = isAbsolute(appData) ? appData : join(geminiDir, appData);
 let stepIndex = 0;
 let prompts = 0;
 let pendingSteerPromptId = null;

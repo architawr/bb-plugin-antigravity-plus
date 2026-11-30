@@ -50,6 +50,18 @@ test('approval is opt-in, isolated by thread and honors denied escalation', () =
   assert.equal(interceptApproval(request('no-subagents', approval('tool_use', ['allow_once'], 'regular_tool'))), true);
 });
 
+test('returns the JSON-RPC decision for one-time and session approvals', () => {
+  start('approval-decisions', true, 'ask');
+  const replies = [];
+  const reply = line => replies.push(JSON.parse(line));
+  assert.equal(interceptApproval(request('approval-decisions', approval('tool_use', ['allow_for_session', 'allow_once', 'deny']), 12), { reply }), true);
+  assert.equal(interceptApproval(request('approval-decisions', approval('tool_use', ['allow_for_session', 'deny']), 13), { reply }), true);
+  assert.deepEqual(replies, [
+    { jsonrpc: '2.0', id: 12, result: { decision: 'allow_once', grantedPermissions: null } },
+    { jsonrpc: '2.0', id: 13, result: { decision: 'allow_for_session', grantedPermissions: null } },
+  ]);
+});
+
 test('promptOnSandboxEscape surfaces sandbox escape prompts even when autoApprove is enabled', () => {
   start('guarded', true, 'ask', { promptOnSandboxEscape: true });
   start('unguarded', true, 'ask', { promptOnSandboxEscape: false });

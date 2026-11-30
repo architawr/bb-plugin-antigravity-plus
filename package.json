@@ -89,6 +89,7 @@
   "scripts": {
     "build": "bb plugin build",
     "check": "tsc --noEmit",
+    "release:check": "node --experimental-strip-types scripts/release.mjs",
     "check:release": "node --experimental-strip-types scripts/check-release.mjs",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "smoke": "node --experimental-strip-types scripts/smoke.mjs"

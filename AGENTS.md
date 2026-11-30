@@ -1,0 +1,68 @@
+# Antigravity Provider +
+
+This plugin connects BB's provider protocol to the Antigravity CLI over ACP.
+Preserve the user's conversation and approval policy when a worker starts,
+resumes, forks, changes accounts, or shuts down.
+
+## Runtime rules
+
+- Read auth metadata through `auth-state.ts`. Never read credentials, token
+  files, or OS Keychain entries. Use synthetic data in tests and screenshots.
+- Use `execFile` or an argument-vector `spawn` with the shell disabled. Strip
+  `ELECTRON_RUN_AS_NODE` before launching agy or probing its CLI.
+- Preserve BB's permission policy, including sandbox-escape prompts and
+  disabled native subagents. Keep the existing BB bridge tool policy scoped
+  to its unambiguous server.
+- Refuse a fresh session when a restore guard requires the existing session.
+  Treat corrupt pending launch state as a restore guard.
+- Importing a runtime module must leave the user's home untouched and allow a
+  fresh Node process to exit. Put persistent state behind runtime entry points.
+
+## Code ownership
+
+- `runtime-primitives.ts` owns atomic writes, locks, subprocess environment
+  sanitization, and bounded collections. It imports only Node modules.
+- `host.ts` admits the original request, enriches options and instructions,
+  then stages the launch before forwarding to the SDK. Roll back pending
+  admission and auth state if forwarding throws.
+- Keep outbound order as `backgroundTasks`, `closeOpenAssistantStream`,
+  `quotaLimits`, then `autoCompactionTracker`. The `ThreadLifecycle` registry
+  handles teardown. The SDK pairs worker identity and reset when it opens a
+  session, so the staged settings belong to that new worker.
+- `dialect.ts` uses SDK types for items and presentations. Use `detail` and
+  `badge` for tool cards. Let the compiler check the dialect without `as any`.
+- `acp-proxy.ts` owns restore, fork, and instruction handling on the ACP wire.
+  `profile-bindings.ts` binds the BB thread and sessions to their local profile.
+
+## Enforcement
+
+| Rule | Enforced by | Level |
+| --- | --- | --- |
+| Auth metadata only and no subprocesses in auth or quota modules | Release gate and auth tests | Static and behavioral |
+| Argument-vector subprocesses and sanitized probes | Release gate and host tests | Static and behavioral |
+| Approval and restore policy | Real SDK bridge tests | Protocol |
+| Canonical presentation and host RPC schemas | TypeScript and SDK test fixtures | Type and protocol |
+| No home writes or hanging import handles | Isolated suite and fresh-process release gate | Process |
+| Runtime sources ship and build outputs stay out of Git | Release gate | Packaging |
+
+## Where to make changes
+
+| Requested change | Start here | Check or update |
+| --- | --- | --- |
+| Resume, fork, or auth reload | `host.ts`, `acp-proxy.ts`, `profile-bindings.ts` | Proxy and host contracts, security docs |
+| Tool cards, approvals, or mode | `dialect.ts`, `host.ts`, `subagents.ts` | SDK bridge tests and feature docs |
+| Background tasks, quotas, or compaction | The matching tracker | Tracker tests and outbound order |
+| Provider settings or installation | `server.ts`, `maintenance.ts`, `usage.ts` | Release parity and settings docs |
+| Package or marketplace metadata | `package.json`, `docs/marketplace-entry.template.json` | Release gate and overview budget |
+
+## Verification
+
+Run `bb plugin types --check .`, `npm run check`, and the isolated test loop in
+[CONTRIBUTING.md](CONTRIBUTING.md). Run `npm run build`,
+`npm run check:release`, and `git diff --check`. Check that `git ls-files dist/`
+is empty and review the staged diff for private data.
+
+Use `npm run release:check` from a clean checkout before release. See
+[docs/RELEASE.md](docs/RELEASE.md) for live smoke checks and publishing steps,
+and [SECURITY.md](SECURITY.md) for data and permission boundaries. Find BB's
+`bb-plugin-authoring` skill in its bundled plugins for SDK and packaging guidance.

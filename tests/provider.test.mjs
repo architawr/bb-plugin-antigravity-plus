@@ -1,3 +1,4 @@
+import { emptySwarmBoardSnapshot, swarmBoardSnapshotSchema } from '../swarm-contract.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import plugin from '../server.ts';
@@ -140,7 +141,7 @@ test('Swarm board refreshes its target after the thread timeline changes', async
         return {
           async call(_method, params, { hostId }) {
             called.push({ ...params, hostId });
-            return {};
+            return swarmBoardSnapshotSchema.parse(emptySwarmBoardSnapshot(params.providerThreadId));
           },
         };
       },

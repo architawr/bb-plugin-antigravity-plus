@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { createProfileBindings } from '../profile-bindings.ts';
 import { sessionParams, setupFakeAgy, withHost } from './host-bridge-fixture.mjs';
 const agentFixture = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
 
@@ -79,6 +80,7 @@ test('default profile survives a host restart, including explicitly empty overri
 test('importing the host and read-only bridge traffic leave default state absent', async t => {
   const { env } = setup(t);
   delete env.BB_ANTIGRAVITY_TASK_STATE_DIR;
+  delete env.AGY_TEST_SPAWNS;
   execFileSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e',
     'await import("./host.ts")'], { env });
   await withHost(env, async ({ call }) => {
@@ -196,9 +198,36 @@ test('the Swarm host handler reads the bound session profile after a legacy bind
   mkdirSync(swarm, { recursive: true });
   writeFileSync(join(swarm, 'members.json'), JSON.stringify({ title: 'Bound profile board', members: [] }));
   const snapshot = JSON.parse(execFileSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e',
-    'const { default: host } = await import("./host.ts"); console.log(JSON.stringify(await host.handlers.readSwarmBoard({ providerThreadId: process.argv[1] })))',
+    'const { experimental_createHostEntryHarness } = await import("@get-bb/plugin-sdk/testing/host"); const { default: host } = await import("./host.ts"); const harness = experimental_createHostEntryHarness(host); try { console.log(JSON.stringify(await harness.experimental_call("readSwarmBoard", { providerThreadId: process.argv[1] }))); } finally { await harness.experimental_dispose(); }',
     providerThreadId,
   ], { env: { ...env, BB_ANTIGRAVITY_APP_DATA_DIR: join(root, 'other-profile') }, encoding: 'utf8', timeout: 30_000 }));
   assert.equal(snapshot.exists, true);
   assert.equal(snapshot.title, 'Bound profile board');
+});
+
+test('notification-form stop and discard release pending requests and discard drops the binding', t => {
+  const { root, stateDir } = setup(t);
+  const path = join(stateDir, 'profile-bindings.json');
+  const bindings = createProfileBindings(path);
+  const params = sessionParams(root, 'notification-thread');
+  const message = (method, id) => ({ jsonrpc: '2.0', method, ...(id === undefined ? {} : { id }), params });
+  const respond = id => bindings.processStdoutMessage({
+    jsonrpc: '2.0', id, result: { providerThreadId: 'bound-session' },
+  });
+  assert.equal(bindings.handleRequest(message('thread/start', 1)), undefined);
+  respond(1);
+  assert.ok(bindings.getAppDataDir('bound-session'));
+  assert.equal(bindings.handleRequest(message('thread/resume', 2)), undefined);
+  assert.match(bindings.handleRequest(message('thread/resume', 3))?.message, /still opening/);
+
+  bindings.handleRequest(message('thread/stop'));
+  assert.equal(bindings.handleRequest(message('thread/resume', 3)), undefined);
+  assert.ok(bindings.getAppDataDir('bound-session'), 'the stopped thread keeps its profile binding');
+
+  bindings.handleRequest(message('thread/discard'));
+  respond(3);
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')).bindings, []);
+  assert.equal(bindings.getAppDataDir('bound-session'), undefined);
+  assert.equal(bindings.handleRequest(message('thread/start', 4)), undefined);
+  bindings.dispose();
 });

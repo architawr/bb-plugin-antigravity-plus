@@ -4,6 +4,7 @@ import {
   ANTIGRAVITY_ACP_DIALECT_ID,
   CANONICAL_ANTIGRAVITY_TOOLS,
   antigravityAcpDialect,
+  structuredCommandExitCode,
   registerAntigravityAcpDialect,
   inferAntigravityToolName,
   mapAntigravityToolKind,
@@ -16,16 +17,21 @@ import {
   applyThreadCommandDescriptionMessage,
 } from '../dialect.ts';
 
-test('exports the correct dialect id and registers idempotently', () => {
+test('registers the Antigravity dialect idempotently with command classification', () => {
   assert.equal(ANTIGRAVITY_ACP_DIALECT_ID, 'antigravity-plus');
-  assert.equal(antigravityAcpDialect.id, 'antigravity-plus');
-
-  const registered1 = registerAntigravityAcpDialect();
-  assert.equal(registered1, antigravityAcpDialect);
-
-  // Calling multiple times should be idempotent and not throw
-  const registered2 = registerAntigravityAcpDialect();
-  assert.equal(registered2, antigravityAcpDialect);
+  const command = {
+    toolCallId: 'registered-command',
+    sessionUpdate: 'tool_call',
+    rawInput: { CommandLine: 'git status', toolSummary: 'Check git status' },
+  };
+  for (const dialect of [registerAntigravityAcpDialect(), registerAntigravityAcpDialect()]) {
+    assert.equal(dialect.id, ANTIGRAVITY_ACP_DIALECT_ID);
+    assert.deepEqual(dialect.toolIdentity(command), { name: 'run_command', kind: 'execute' });
+    const classification = dialect.classifyToolCall(command);
+    assert.deepEqual(classification.item, { type: 'command', command: 'git status', cwd: '' });
+    assert.equal(classification.presentation.title, 'Check git status');
+    assert.equal(classification.presentation.detail, 'git status');
+  }
 });
 
 test('canonical tools set contains expected Antigravity tools', () => {
@@ -950,4 +956,11 @@ test('classifyToolCall formats Antigravity swarm tools cleanly', () => {
   });
   assert.equal(waitCard.presentation.label.completed, 'Resumed from swarm board');
   assert.equal(waitCard.presentation.title, 'Wait for swarm updates');
+});
+
+test('only safe integers are accepted as command exit codes', () => {
+  assert.equal(structuredCommandExitCode({ exit_code: 2.5 }), null);
+  assert.equal(structuredCommandExitCode({ exit_code: '9007199254740993' }), null);
+  assert.equal(structuredCommandExitCode({ exit_code: '-1' }), -1);
+  assert.equal(parseAntigravityCommandOutput('Command exited with code 9007199254740993').exitCode, null);
 });

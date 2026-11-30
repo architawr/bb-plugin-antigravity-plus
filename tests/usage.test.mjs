@@ -6,7 +6,10 @@ import {
   readAntigravityProviderUsage,
   registerAntigravityUsageSource,
 } from '../usage.ts';
-import { experimental_providerBridge } from '../host.ts';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { withHost } from './host-bridge-fixture.mjs';
 import { providerUsageResultSchema } from '@get-bb/plugin-sdk/provider-bridge';
 
 const SAMPLE_USAGE_JSON = JSON.stringify({
@@ -241,36 +244,17 @@ test('returns error when command resolution throws', async () => {
   assert.equal(result.usage.status, 'error');
 });
 
-test('responds to provider/usage JSON-RPC requests', async () => {
-  const originalWrite = process.stdout.write;
-  try {
-    const response = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('No usage response')), 5000);
-      process.stdout.write = function (chunk, ...args) {
-        if (typeof chunk === 'string') {
-          let parsed;
-          try { parsed = JSON.parse(chunk); } catch {}
-          if (parsed?.id === 42) {
-            clearTimeout(timer);
-            resolve(parsed);
-            return true;
-          }
-        }
-        return originalWrite.call(this, chunk, ...args);
-      };
-      experimental_providerBridge.start();
-      experimental_providerBridge.handleLine(JSON.stringify({
-          jsonrpc: '2.0', id: 42, method: 'provider/usage',
-          params: { providerOptions: { acpLaunchSpec: { displayName: 'Missing', command: 'missing-antigravity-test-command', args: [], env: {} } } },
-        }));
+test('responds to provider/usage JSON-RPC requests', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-usage-host-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, HOME: root, USERPROFILE: root, BB_TEST_DATA_DIR: join(root, 'data') };
+  delete env.BB_ANTIGRAVITY_TASK_STATE_DIR;
+  await withHost(env, async ({ call }) => {
+    const parsed = await call('provider/usage', {
+      providerOptions: { acpLaunchSpec: { displayName: 'Missing', command: 'missing-antigravity-test-command', args: [], env: {} } },
     });
-    const parsed = await response;
-    assert.equal(parsed.jsonrpc, '2.0');
-    assert.equal(parsed.id, 42);
     assert.deepEqual(providerUsageResultSchema.parse(parsed.result), { supported: true, usage: { status: 'not_installed' } });
-  } finally {
-    process.stdout.write = originalWrite;
-  }
+  });
 });
 
 test('registers discoverable provider-usage.v1 RPC handlers and returns host usage', async () => {
@@ -329,31 +313,41 @@ test('registers discoverable provider-usage.v1 RPC handlers and returns host usa
   ]);
 });
 
-test('evicts cached usage when the provider is removed', async () => {
+test('evicts cached usage and its generation when the provider is removed', async () => {
   let handlers;
   let enabled = true;
-  let collections = 0;
+  const refreshes = [];
   const bb = {
     pluginId: 'antigravity-plus',
     rpc: { register(_contract, registered) { handlers = registered; } },
     sdk: {
       hosts: { get: async () => ({ id: 'host_1', name: 'Machine', status: 'connected' }) },
       providers: { list: async () => enabled ? [{ id: 'antigravity-plus', pluginId: 'antigravity-plus' }] : [] },
-      system: { usageLimits: async () => {
-        collections++;
+      system: { usageLimits: async ({ refresh }) => {
+        refreshes.push(refresh);
         return { 'antigravity-plus': normalizeAntigravityUsageOutput(SAMPLE_USAGE_JSON).usage };
       } },
     },
   };
-  registerAntigravityUsageSource(bb);
+  let dispose;
+  bb.onDispose = callback => { dispose = callback; };
+  const source = registerAntigravityUsageSource(bb);
   const getResource = handlers['provider-usage.v1.getResource'];
   const resourceId = JSON.stringify(['host_1', 'antigravity-plus']);
-  assert.equal((await getResource({ resourceId, refresh: true })).usage.status, 'ok');
+  source.clearCache('host_1');
+  assert.equal((await getResource({ resourceId, refresh: false })).usage.status, 'ok');
+  await getResource({ resourceId, refresh: false });
+  assert.deepEqual(refreshes, [true]);
   enabled = false;
   await assert.rejects(getResource({ resourceId, refresh: true }), /no longer exists/);
   enabled = true;
   await getResource({ resourceId, refresh: false });
-  assert.equal(collections, 2);
+  assert.deepEqual(refreshes, [true, true]);
+  source.clearCache();
+  await getResource({ resourceId, refresh: false });
+  assert.deepEqual(refreshes, [true, true, true]);
+  dispose();
+  await assert.rejects(getResource({ resourceId, refresh: false }), /disposed/);
 });
 
 test('keeps healthy hosts visible and preserves cache when one host lookup fails', async () => {

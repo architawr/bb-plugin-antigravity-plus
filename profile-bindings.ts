@@ -93,11 +93,11 @@ export function createProfileBindings(path = defaultProfileBindingsPath()) {
           // Tolerate an unreadable state file on discard so cleanup cannot be blocked.
         }
       }
-      return;
+      return undefined;
     }
 
     const parsed = requestSchema.safeParse(request);
-    if (!parsed.success) return;
+    if (!parsed.success) return undefined;
     const { id, method, params: { threadId, providerThreadId, sourceProviderThreadId } } = parsed.data;
     if ([...pending.values()].some(opening => opening.threadId === threadId)) {
       return { id, message: SESSION_PENDING };
@@ -115,6 +115,7 @@ export function createProfileBindings(path = defaultProfileBindingsPath()) {
     } catch {
       return { id, message: STATE_ERROR };
     }
+    return undefined;
   }
 
   function processStdoutMessage(message: any): boolean {

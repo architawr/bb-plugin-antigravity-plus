@@ -113,10 +113,17 @@ test('the tracker holds no state for idle threads, ended sessions or discarded t
   tracker.processDeltas('ended', [{ kind: 'session.ended' }]);
   assert.equal(tracker.trackedThreadCount(), 0);
 
+  tracker.processDeltas('stopped', [text(NOTICE)]);
+  tracker.onThreadStop('stopped');
+  assert.equal(tracker.trackedThreadCount(), 0);
+  assert.equal(tracker.processDeltas('stopped', [boundary])[0], boundary);
+
   // A blocked thread is remembered until its next normal turn, or until it is discarded.
   tracker.processDeltas('blocked', [{ kind: 'turn.open' }, text(NOTICE), close, boundary]);
   assert.equal(tracker.trackedThreadCount(), 1);
-  tracker.processDeltas('blocked', [{ kind: 'turn.open' }, text('done'), close, boundary]);
+  tracker.onThreadStop('blocked');
+  const unblocked = tracker.processDeltas('blocked', [{ kind: 'turn.open' }, text('done'), close, boundary]);
+  assert.ok(unblocked.some(delta => delta.rateLimits?.status === 'allowed'));
   assert.equal(tracker.trackedThreadCount(), 0);
   tracker.processDeltas('discarded', [{ kind: 'turn.open' }, text(NOTICE), close, boundary]);
   tracker.forgetThread('discarded');
