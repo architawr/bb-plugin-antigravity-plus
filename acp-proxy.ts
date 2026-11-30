@@ -62,7 +62,7 @@
  */
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { forkAgyConversation, resolveAgyAppDataDir, type SqliteDatabaseClass } from "./agy-fork.ts";
 import { BB_ANTIGRAVITY_AUTH_STATE_ENV, readAgyAuthStateStamp } from "./auth-state.ts";
@@ -1045,6 +1045,40 @@ async function loadSqlite(): Promise<SqliteDatabaseClass | undefined> {
   }
 }
 
+const MCP_SESSION_METHODS = new Set(["session/new", "session/load", "session/resume", "session/fork"]);
+const HOST_ARTIFACT_DIGEST_RE = /^[a-f0-9]{64}$/u;
+
+/**
+ * BB's bridge starts its MCP server from the plugin artifact path it was loaded from, which BB deletes on
+ * plugin reload. When a session request names that deleted file and this proxy runs the same build from the
+ * plugin's own copy, point the server at the copy so a restarted session keeps its BB tools.
+ */
+export function repointBridgeMcpServers(
+  line: string,
+  ownFile: string | undefined,
+  exists: (path: string) => boolean = existsSync,
+): string {
+  if (!ownFile || !line.includes('"mcpServers"')) return line;
+  const digest = basename(dirname(ownFile));
+  if (!HOST_ARTIFACT_DIGEST_RE.test(digest)) return line;
+  const message = parse(line);
+  const servers = message?.params?.mcpServers;
+  if (!message || !MCP_SESSION_METHODS.has(message.method) || !Array.isArray(servers)) return line;
+  let changed = false;
+  for (const server of servers) {
+    if (!server || typeof server !== "object" || !Array.isArray(server.args)) continue;
+    server.args = server.args.map((arg: unknown) => {
+      if (
+        typeof arg !== "string" || arg === ownFile || basename(arg) !== basename(ownFile) ||
+        basename(dirname(arg)) !== digest || exists(arg)
+      ) return arg;
+      changed = true;
+      return ownFile;
+    });
+  }
+  return changed ? JSON.stringify(message) : line;
+}
+
 /** Runs the proxy as this process: argv is the agy command and its arguments. */
 export async function runAgyAcpProxy(argv: string[]): Promise<void> {
   const [command, ...args] = argv;
@@ -1086,7 +1120,9 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
     ...(Database ? { fork: (sourceId: string) => forkAgyConversation(appDataDir, sourceId, Database, undefined, log) } : {}),
     log,
   });
-  createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line => proxy.fromClient(line));
+  createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line => {
+    proxy.fromClient(repointBridgeMcpServers(line, process.argv[1]));
+  });
   createInterface({ input: child.stdout, crlfDelay: Infinity }).on("line", line => {
     if (!answered) {
       answered = true;

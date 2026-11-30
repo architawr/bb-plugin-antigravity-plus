@@ -1,4 +1,18 @@
-import { accessSync, constants, existsSync, readdirSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  accessSync,
+  chmodSync,
+  constants,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  utimesSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { experimental_hostToolchain } from "@get-bb/plugin-sdk/process";
@@ -45,6 +59,89 @@ function resolveProxyHostFile(hostFile: string): string | null {
     }
   }
   return bestPath;
+}
+
+const PROXY_HOST_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
+const PROXY_HOST_TOUCH_MS = 24 * 60 * 60 * 1000;
+
+function sameFileContent(left: string, right: string): boolean {
+  try {
+    if (statSync(left).size !== statSync(right).size) return false;
+    return readFileSync(left).equals(readFileSync(right));
+  } catch {
+    return false;
+  }
+}
+
+function pruneProxyHostCopies(cacheDir: string, keepDigest: string): void {
+  let entries;
+  try {
+    entries = readdirSync(cacheDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const cutoff = Date.now() - PROXY_HOST_RETENTION_MS;
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name === keepDigest || !ARTIFACT_DIGEST_RE.test(entry.name)) continue;
+    const dir = join(cacheDir, entry.name);
+    try {
+      const newest = Math.max(...readdirSync(dir).map(name => statSync(join(dir, name)).mtimeMs));
+      if (newest < cutoff) rmSync(dir, { recursive: true, force: true });
+    } catch {
+      continue;
+    }
+  }
+}
+
+// BB's ACP bridge keeps a session's launch command for the life of the session and respawns the agent
+// from it. BB deletes the artifact directory on plugin reload or upgrade, so a command that names the
+// artifact strands every session started before the reload. The proxy therefore launches from a copy
+// the plugin owns, one per build, which outlives the artifact.
+function stableProxyHostFile(hostFile: string, cacheDir: string): string | null {
+  const digest = basename(dirname(hostFile));
+  if (!ARTIFACT_DIGEST_RE.test(digest)) return null;
+  const target = join(cacheDir, digest, basename(hostFile));
+  try {
+    if (!existsSync(hostFile)) return statSync(target).isFile() ? keepProxyHostCopy(target) : null;
+    if (!sameFileContent(hostFile, target)) {
+      mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+      const temp = `${target}.${process.pid}.${randomUUID()}.tmp`;
+      try {
+        copyFileSync(hostFile, temp);
+        chmodSync(temp, 0o600);
+        renameSync(temp, target);
+      } finally {
+        rmSync(temp, { force: true });
+      }
+      pruneProxyHostCopies(cacheDir, digest);
+      return target;
+    }
+    return keepProxyHostCopy(target);
+  } catch {
+    return null;
+  }
+}
+
+// Retention counts from the last launch, so a build that live sessions still use is not pruned.
+function keepProxyHostCopy(target: string): string {
+  try {
+    if (Date.now() - statSync(target).mtimeMs > PROXY_HOST_TOUCH_MS) {
+      const now = new Date();
+      utimesSync(target, now, now);
+    }
+  } catch {
+    // Retention is best effort.
+  }
+  return target;
+}
+
+function resolveProxyLaunchFile(proxy: AgyAcpProxyLaunch): string | null {
+  if (!proxy.hostCacheDir) return resolveProxyHostFile(proxy.hostFile);
+  const stable = stableProxyHostFile(proxy.hostFile, proxy.hostCacheDir);
+  if (stable) return stable;
+  const fallback = resolveProxyHostFile(proxy.hostFile);
+  if (!fallback) return null;
+  return stableProxyHostFile(fallback, proxy.hostCacheDir) ?? fallback;
 }
 
 function isAbsoluteDirectory(path: string): boolean {
@@ -134,6 +231,8 @@ export interface AgyAcpProxyLaunch {
   hostFile: string;
   /** Where the proxy keeps per-session state; omit to keep it in memory only. */
   stateDir?: string;
+  /** Where the plugin keeps a copy of each host artifact build to launch from; omit to launch the artifact itself. */
+  hostCacheDir?: string;
 }
 
 // Resolve on the agent host, where the CLI is installed, rather than the BB server.
@@ -162,7 +261,7 @@ export function resolveAntigravityLaunchSpec(request: any, proxy?: AgyAcpProxyLa
     applyProfileFlags(spec, mergedEnv);
     if (isAgyAcpProxyDisabledForRequest(request)) continue;
     if (!isAgy || !proxy || method.startsWith("provider/")) continue;
-    const proxyHostFile = resolveProxyHostFile(proxy.hostFile);
+    const proxyHostFile = resolveProxyLaunchFile(proxy);
     if (!proxyHostFile) continue;
     const threadId = isSafeProxyStateId(params?.threadId) ? params.threadId : undefined;
     spec.args = [proxyHostFile, AGY_ACP_PROXY_FLAG, spec.command, ...(Array.isArray(spec.args) ? spec.args : [])];

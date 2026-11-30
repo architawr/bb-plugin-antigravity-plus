@@ -188,6 +188,7 @@ function parseMaintenanceRequest(parsed: unknown): {
 let stdoutFilterInstalled = false;
 const hostFile = fileURLToPath(import.meta.url);
 let proxyStateDir: string | undefined;
+let proxyHostCacheDir: string | undefined;
 const autoApproveThreads = new Map<string, boolean>();
 const promptOnSandboxEscapeThreads = new Map<string, boolean>();
 const commandDescriptionsThreads = new Map<string, boolean>();
@@ -479,7 +480,10 @@ function disposeTracker() {
 export const experimental_providerBridge = {
   ...experimental_acpProviderBridge,
   start(context?: { dataDir?: string }) {
-    if (typeof context?.dataDir === "string") proxyStateDir = join(context.dataDir, "acp-proxy", "instructions");
+    if (typeof context?.dataDir === "string") {
+      proxyStateDir = join(context.dataDir, "acp-proxy", "instructions");
+      proxyHostCacheDir = join(context.dataDir, "acp-proxy", "host");
+    }
     ensureStdoutFilter();
   },
   onClose() {
@@ -505,7 +509,7 @@ export const experimental_providerBridge = {
       write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32000, message } })}\n`);
       return;
     }
-    resolveAntigravityLaunchSpec(parsed, { hostFile, stateDir: proxyStateDir });
+    resolveAntigravityLaunchSpec(parsed, { hostFile, stateDir: proxyStateDir, hostCacheDir: proxyHostCacheDir });
     const sessionError = getSessionInstructions().handleInboundRequest(parsed, proxyStateDir);
     if (sessionError) {
       const write = rawStdoutWrite ?? process.stdout.write.bind(process.stdout);
