@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +19,7 @@ import {
   isAgyVersionTooOld,
   parseAgyVersion,
   repointBridgeMcpServers,
+  touchProxyHostCopy,
   withSystemPrompt,
 } from '../acp-proxy.ts';
 import { resolveAntigravityLaunchSpec } from '../cli.ts';
@@ -1505,4 +1506,42 @@ test('a restarted session reaches BB tools through the running proxy build when 
   assert.equal(repointBridgeMcpServers(prompt, own, onlyOwnExists), prompt);
   assert.equal(repointBridgeMcpServers('not json "mcpServers"', own, onlyOwnExists), 'not json "mcpServers"');
   assert.equal(repointBridgeMcpServers(present, '/plugin/host.mjs', onlyOwnExists), present);
+});
+
+test('touchProxyHostCopy refreshes stale cached proxy copies, throttles recent ones, and skips symlinks or non-digest paths', t => {
+  const root = mkdtempSync(join(tmpdir(), 'agp-touch-host-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const digestDir = join(root, 'a'.repeat(64));
+  const plainDir = join(root, 'not-a-digest');
+  mkdirSync(digestDir, { recursive: true });
+  mkdirSync(plainDir, { recursive: true });
+
+  const nowMs = Date.now();
+  const staleTime = new Date(nowMs - 10 * 24 * 60 * 60 * 1000);
+  const recentTime = new Date(nowMs - 60 * 60 * 1000);
+
+  const staleCopy = join(digestDir, 'host.mjs');
+  writeFileSync(staleCopy, 'export default 1;\n');
+  utimesSync(staleCopy, staleTime, staleTime);
+  touchProxyHostCopy(staleCopy, nowMs);
+  assert.ok(Math.abs(lstatSync(staleCopy).mtimeMs - nowMs) < 5_000, 'stale cached copy mtime should refresh');
+
+  utimesSync(staleCopy, recentTime, recentTime);
+  const beforeRecent = lstatSync(staleCopy).mtimeMs;
+  touchProxyHostCopy(staleCopy, nowMs);
+  assert.equal(lstatSync(staleCopy).mtimeMs, beforeRecent, 'recent cached copy should stay throttled');
+
+  const nonDigestCopy = join(plainDir, 'host.mjs');
+  writeFileSync(nonDigestCopy, 'export default 2;\n');
+  utimesSync(nonDigestCopy, staleTime, staleTime);
+  const beforePlain = lstatSync(nonDigestCopy).mtimeMs;
+  touchProxyHostCopy(nonDigestCopy, nowMs);
+  assert.equal(lstatSync(nonDigestCopy).mtimeMs, beforePlain, 'non-digest path must not be touched');
+
+  if (process.platform !== 'win32') {
+    const linkCopy = join(digestDir, 'link.mjs');
+    symlinkSync(nonDigestCopy, linkCopy);
+    touchProxyHostCopy(linkCopy, nowMs);
+    assert.equal(lstatSync(nonDigestCopy).mtimeMs, beforePlain, 'symlink target must not be touched');
+  }
 });

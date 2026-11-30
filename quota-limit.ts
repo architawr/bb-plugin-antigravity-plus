@@ -37,9 +37,11 @@ const QUOTA_WINDOW_LABEL = "Antigravity quota";
 const MAX_NOTICE_LENGTH = 600;
 const NOTICE_PATTERN = /^⚠️?\s*[^\n]*\bquota\b/i;
 const QUOTA_EXHAUSTION_PATTERN = /\b(?:reached|exceeded|exhausted|limit|depleted|out\s+of\s+quota|ran\s+out)\b/i;
-const RESETS_IN_PATTERN = /\bresets?\s+in\s+((?:\d+\s*(?:d|h|m|s)\s*)+)/i;
-const DURATION_PART_PATTERN = /(\d+)\s*(d|h|m|s)/gi;
+const RESETS_IN_PATTERN = /\bresets?\s+in\s+((?:\d+\s*(?:d|h|m|s)(?![a-z])(?:\s+(?=\d))?)+)(?!\s*\d)/i;
+const DURATION_PART_PATTERN = /(\d+)\s*(d|h|m|s)(?![a-z])/gi;
 const UNIT_MS: Record<string, number> = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1_000 };
+const MAX_RESET_DURATION_MS = 365 * 86_400_000;
+const MAX_BLOCKED_THREADS = 512;
 
 export interface QuotaNotice {
   message: string;
@@ -63,8 +65,15 @@ export function parseQuotaNotice(text: string, nowMs: number): QuotaNotice | nul
     let durationMs = 0;
     for (const [, amount, unit] of resetsIn.matchAll(DURATION_PART_PATTERN)) {
       durationMs += Number(amount) * UNIT_MS[unit!.toLowerCase()]!;
+      if (!Number.isFinite(durationMs) || durationMs > MAX_RESET_DURATION_MS) {
+        durationMs = Number.NaN;
+        break;
+      }
     }
-    resetsAtMs = Math.max(0, Math.round(nowMs + durationMs));
+    if (Number.isFinite(durationMs) && Number.isFinite(nowMs)) {
+      const candidate = Math.max(0, Math.round(nowMs + durationMs));
+      if (Number.isSafeInteger(candidate)) resetsAtMs = candidate;
+    }
   }
   return { message, resetsAtMs };
 }
@@ -98,6 +107,16 @@ export function createQuotaLimitTracker(options: { now?: () => number } = {}) {
   const now = options.now ?? Date.now;
   const threads = new Map<string, ThreadState>();
   const blockedThreads = new Set<string>();
+
+  function rememberBlockedThread(threadId: string): void {
+    blockedThreads.delete(threadId);
+    blockedThreads.add(threadId);
+    while (blockedThreads.size > MAX_BLOCKED_THREADS) {
+      const oldest = blockedThreads.values().next().value;
+      if (oldest === undefined) break;
+      blockedThreads.delete(oldest);
+    }
+  }
 
   function stateFor(threadId: string): ThreadState {
     let state = threads.get(threadId);
@@ -162,7 +181,7 @@ export function createQuotaLimitTracker(options: { now?: () => number } = {}) {
           if (!blockedThreads.delete(threadId)) return undefined;
           return [{ kind: "provider.rateLimits", rateLimits: rateLimitState("allowed", null) }, delta];
         }
-        blockedThreads.add(threadId);
+        rememberBlockedThread(threadId);
         const providerTurnId = typeof delta.providerTurnId === "string" ? { providerTurnId: delta.providerTurnId } : {};
         return [
           { kind: "provider.rateLimits", rateLimits: rateLimitState("blocked", notice) },

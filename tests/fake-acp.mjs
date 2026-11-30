@@ -2,10 +2,11 @@ import { createInterface } from 'node:readline';
 const send = message => process.stdout.write(JSON.stringify(message) + '\n');
 const reply = (id, result) => send({ jsonrpc: '2.0', id, result });
 let promptId;
+const sessionId = process.env.FAKE_ACP_SESSION_ID || 'fake-session';
 createInterface({ input: process.stdin }).on('line', line => {
   const m = JSON.parse(line);
   if (m.method === 'initialize') reply(m.id, { protocolVersion: 1, agentCapabilities: { loadSession: true }, agentInfo: { name: 'fake', version: '1' } });
-  if (m.method === 'session/new') reply(m.id, { sessionId: 'fake-session' });
+  if (m.method === 'session/new') reply(m.id, { sessionId });
   if (m.method === 'session/prompt') {
     promptId = m.id;
     const promptText = Array.isArray(m.params?.prompt) ? m.params.prompt.map(p => p.text || '').join('\n') : '';
@@ -16,7 +17,7 @@ createInterface({ input: process.stdin }).on('line', line => {
       for (const text of [notice.slice(0, 12), notice.slice(12)]) {
         send({
           jsonrpc: '2.0', method: 'session/update',
-          params: { sessionId: 'fake-session', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } },
+          params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } },
         });
       }
       reply(promptId, { stopReason: 'end_turn' });

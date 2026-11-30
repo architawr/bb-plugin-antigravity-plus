@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createQuotaLimitTracker, parseQuotaNotice } from '../quota-limit.ts';
@@ -15,6 +17,20 @@ test('parseQuotaNotice reads agy quota notices and their reset time', () => {
   });
   assert.equal(parseQuotaNotice('⚠️ Model quota exceeded. Resets in 1d 2h', 0).resetsAtMs, 26 * 3_600_000);
   assert.equal(parseQuotaNotice('⚠ Individual quota reached.', 0).resetsAtMs, null);
+  for (const ambiguous of [
+    '⚠ Quota exceeded. Resets in 5ms.',
+    '⚠ Quota exceeded. Resets in 2 months.',
+    '⚠ Quota exceeded. Resets in 1st cycle.',
+    '⚠ Quota exceeded. Resets in 2 hours 30 minutes.',
+    '⚠ Quota exceeded. Resets in 2h 30 months.',
+    `⚠ Quota exceeded. Resets in ${'9'.repeat(25)}d.`,
+    `⚠ Quota exceeded. Resets in ${'9'.repeat(310)}s.`,
+    '⚠ Quota exceeded. Resets in 366d.',
+  ]) {
+    const parsed = parseQuotaNotice(ambiguous, 1_700_000_000_000);
+    assert.ok(parsed, ambiguous);
+    assert.equal(parsed.resetsAtMs, null, ambiguous);
+  }
   for (const text of [
     'Quota for Gemini is at 98%, it resets in 2h. Continuing.',
     '⚠ The build failed.',
@@ -105,15 +121,22 @@ test('the tracker holds no state for idle threads, ended sessions or discarded t
   tracker.processDeltas('discarded', [{ kind: 'turn.open' }, text(NOTICE), close, boundary]);
   tracker.forgetThread('discarded');
   assert.equal(tracker.trackedThreadCount(), 0);
+
+  // Blocked thread memory is capped even when stopped threads are never discarded.
+  for (let index = 0; index < 600; index += 1) {
+    tracker.processDeltas(`quota-${index}`, [{ kind: 'turn.open' }, text(NOTICE), close, boundary]);
+  }
+  assert.equal(tracker.trackedThreadCount(), 512);
 });
 
 test('the host bridge fails agy quota turns and leaves quota prose alone', { skip: process.platform === 'win32' }, async t => {
   const { root, env } = setupFakeAgy(t, agentFixture);
-  await withHost(env, async ({ call, messages, waitFor }) => {
+  const sessionUuid = '9a6a33d2-0afa-4caa-9e67-30de71f632d5';
+  await withHost({ ...env, FAKE_ACP_SESSION_ID: sessionUuid }, async ({ call, messages, waitFor }) => {
     const params = sessionParams(root);
     const started = await call('thread/start', params);
     const providerThreadId = started.result?.providerThreadId;
-    assert.ok(providerThreadId, JSON.stringify(started));
+    assert.equal(providerThreadId, sessionUuid, JSON.stringify(started));
 
     async function runTurn(clientRequestId, prompt) {
       const from = messages.length;
@@ -123,8 +146,15 @@ test('the host bridge fails agy quota turns and leaves quota prose alone', { ski
       return messages.slice(from).flatMap(message => message.params?.deltas ?? []);
     }
 
+    // Write an auto-compaction CHECKPOINT on the same turn as the quota notice to verify
+    // synthetic compaction items do not clear the buffered quota notice.
+    const transcriptDir = join(root, 'home', '.gemini', 'antigravity-cli', 'brain', sessionUuid, '.system_generated', 'logs');
+    mkdirSync(transcriptDir, { recursive: true });
+    writeFileSync(join(transcriptDir, 'transcript.jsonl'), '{"step_index":2,"type":"CHECKPOINT","status":"DONE"}\n');
+
     const before = Date.now();
     const failed = await runTurn('creq_23456789ab', 'quota-limit-test');
+    assert.ok(failed.some(delta => delta.kind === 'context.compacted'), JSON.stringify(failed));
     assert.deepEqual(failed.slice(-3).map(delta => delta.kind), ['provider.rateLimits', 'provider.error', 'turn.boundary']);
     const [rateLimits, error, end] = failed.slice(-3);
     assert.equal(rateLimits.rateLimits.status, 'blocked');

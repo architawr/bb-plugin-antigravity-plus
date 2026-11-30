@@ -1049,13 +1049,13 @@ const MCP_SESSION_METHODS = new Set(["session/new", "session/load", "session/res
 const HOST_ARTIFACT_DIGEST_RE = /^[a-f0-9]{64}$/u;
 const PROXY_HOST_TOUCH_MS = 24 * 60 * 60 * 1000;
 
-function touchProxyHostCopy(ownFile: string | undefined): void {
+export function touchProxyHostCopy(ownFile: string | undefined, nowMs = Date.now()): void {
   if (!ownFile || !HOST_ARTIFACT_DIGEST_RE.test(basename(dirname(ownFile)))) return;
   try {
     const st = lstatSync(ownFile);
     if (!st.isFile()) return;
-    if (Date.now() - st.mtimeMs > PROXY_HOST_TOUCH_MS) {
-      const now = new Date();
+    if (nowMs - st.mtimeMs > PROXY_HOST_TOUCH_MS) {
+      const now = new Date(nowMs);
       utimesSync(ownFile, now, now);
     }
   } catch {

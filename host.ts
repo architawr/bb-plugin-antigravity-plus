@@ -437,7 +437,6 @@ function processBridgeOutputLine(line: string): string[] {
   const profileChanged = getProfileBindings().processStdoutMessage(message);
   const descriptionsChanged = applyThreadCommandDescriptionMessage(message, commandDescriptionsThreads);
   recordSandboxEscapeDeltas(message);
-  const compactionChanged = getAutoCompactionTracker().processStdoutMessage(message);
   let tasksChanged = false;
   let streamChanged = false;
   const params = message?.params;
@@ -448,6 +447,9 @@ function processBridgeOutputLine(line: string): string[] {
     streamChanged = quotaChecked !== params.deltas;
     if (streamChanged) params.deltas = quotaChecked;
   }
+  // Run after quotaLimits so synthetic auto-compaction items never clear a buffered
+  // quota notice, and so quota exhaustion during manual /compact closes as failed.
+  const compactionChanged = getAutoCompactionTracker().processStdoutMessage(message);
   return [profileChanged || modesChanged || descriptionsChanged || compactionChanged || tasksChanged || streamChanged
     ? JSON.stringify(message)
     : line];
