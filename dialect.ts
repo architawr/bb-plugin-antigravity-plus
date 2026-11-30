@@ -1,3 +1,5 @@
+import type { DeltaItemShape, DeltaPresentation } from "@get-bb/plugin-sdk/provider-bridge";
+import { BoundedMap } from "./runtime-primitives.ts";
 import {
   experimental_registerAcpDialect,
   type AcpDialect,
@@ -8,37 +10,8 @@ import {
 
 export type AcpToolUpdateEvent = AcpToolCallUpdateEvent;
 
-export interface AcpDialectToolIdentity {
-  name?: string;
-  kind?: AcpToolKind;
-}
-
-export interface DialectPresentationBadge {
-  label: string;
-  tone: "destructive" | "neutral";
-  glyph?: string;
-  hint?: string;
-}
-
-export interface DialectPresentation {
-  label: {
-    pending: string;
-    completed: string;
-  };
-  icon: {
-    glyph: string;
-  };
-  title?: string;
-  subtitle?: string;
-  detail?: string;
-  badge?: {
-    glyph: string;
-    label: string;
-    hint: string;
-    tone: "destructive" | "neutral";
-  };
-  badges?: DialectPresentationBadge[];
-}
+export type AcpDialectToolIdentity = AcpToolIdentity;
+export type DialectPresentation = DeltaPresentation;
 
 const PRESENTATION_DETAIL_MAX_LENGTH = 280;
 
@@ -52,7 +25,7 @@ export type AcpDialectToolClassification =
   | {
       kind: "command";
       presentation: DialectPresentation;
-      item?: Record<string, unknown>;
+      item: DeltaItemShape;
     }
   | {
       kind: "delegation";
@@ -61,14 +34,14 @@ export type AcpDialectToolClassification =
       background: boolean;
       childRef?: string;
       presentation: DialectPresentation;
-      item?: Record<string, unknown>;
+      item: DeltaItemShape;
     }
   | {
       kind: "tool_use";
       tool: string;
       detail?: string | null;
       presentation: DialectPresentation;
-      item?: Record<string, unknown>;
+      item: DeltaItemShape;
     };
 
 export const ANTIGRAVITY_ACP_DIALECT_ID = "antigravity-plus";
@@ -135,11 +108,10 @@ export function applyThreadCommandDescriptionMessage(
         !enabled &&
         typeof delta.item.command === "string" &&
         delta.item.command.length > 0 &&
-        (delta.presentation.subtitle === delta.item.command ||
-          delta.presentation.detail === truncatePresentationDetail(delta.item.command))
+        delta.presentation.detail === truncatePresentationDetail(delta.item.command)
       ) {
         delta.presentation.title = delta.item.command;
-        delete delta.presentation.subtitle;
+
         delete delta.presentation.detail;
         modified = true;
       }
@@ -176,7 +148,7 @@ export function extractEventOutputText(event: { content?: unknown; rawOutput?: u
 // Event hook & deduplication
 type ToolUpdateListener = (event: AcpToolUpdateEvent) => void;
 const toolUpdateListeners = new Set<ToolUpdateListener>();
-const lastNotifiedSteps = new Map<string, { stepKey: string; hasInput: boolean; hasTitle: boolean; outputText: string }>();
+const lastNotifiedSteps = new BoundedMap<string, { stepKey: string; hasInput: boolean; hasTitle: boolean; outputText: string }>(1000);
 const normalizedCommandResults = new WeakMap<AcpToolUpdateEvent, { exitCode: number | null; cleanOutput: string }>();
 
 export function onToolUpdate(listener: ToolUpdateListener): () => void {
@@ -205,9 +177,6 @@ function notifyToolUpdate(event: AcpToolUpdateEvent): void {
       prev.outputText === outputText
     ) {
       return;
-    }
-    if (lastNotifiedSteps.size > 1000) {
-      lastNotifiedSteps.clear();
     }
     lastNotifiedSteps.set(toolCallId, {
       stepKey,
@@ -240,11 +209,11 @@ function normalizeToolCandidate(raw: unknown): string | null {
   return null;
 }
 
-export function inferAntigravityToolName(event: AcpToolUpdateEvent): string | null {
+export function inferAntigravityToolName(event: { name?: string; title?: string; kind?: string; rawInput?: unknown; _meta?: unknown }): string | null {
   if (!event || typeof event !== "object") return null;
 
   // 1. Check event._meta
-  const meta = (event as Record<string, unknown>)._meta;
+  const meta = event._meta;
   if (meta && typeof meta === "object") {
     const metaObj = meta as Record<string, unknown>;
     const metaName =
@@ -430,8 +399,8 @@ export function structuredCommandExitCode(rawOutput: unknown): number | null {
   if (!rawOutput || typeof rawOutput !== "object") return null;
   for (const key of ["exit_code", "exitCode"]) {
     const value: unknown = Reflect.get(rawOutput, key);
-    if (typeof value === "number") return value;
-    if (typeof value === "string" && value.trim() && Number.isFinite(Number(value))) return Number(value);
+    const numeric = typeof value === "string" && value.trim() ? Number(value) : value;
+    if (typeof numeric === "number" && Number.isSafeInteger(numeric)) return numeric;
   }
   return null;
 }
@@ -566,7 +535,8 @@ export function parseAntigravityCommandOutput(rawText: string): {
     /^(?:(?:Created At:[^\r\n]*|Completed At:[^\r\n]*|(?:The c|C)ommand exited with code -?\d+\b[^\r\n]*|The user changed the command to be run to:[^\r\n]*|This command includes call\(s\) to[^\r\n]*|[ \t]*)\r?\n)*(?:Command output|Output):\r?\n/i
   );
   const exitCodeMatch = (headerSplitMatch?.[0] ?? rawText).match(/^(?:The c|C)ommand exited with code (-?\d+)\b\.?/m);
-  const exitCode = exitCodeMatch ? parseInt(exitCodeMatch[1], 10) : null;
+  const parsedExitCode = exitCodeMatch ? Number(exitCodeMatch[1]) : NaN;
+  const exitCode = Number.isSafeInteger(parsedExitCode) ? parsedExitCode : null;
 
   let cleanOutput: string;
   if (headerSplitMatch) {
@@ -710,7 +680,6 @@ export function classifyToolCall(event: AcpToolUpdateEvent): AcpDialectToolClass
               ...(commandLine
                 ? {
                     detail: truncatePresentationDetail(commandLine),
-                    subtitle: commandLine,
                   }
                 : {}),
             }
@@ -725,7 +694,6 @@ export function classifyToolCall(event: AcpToolUpdateEvent): AcpDialectToolClass
                 hint: "Command runs outside the sandbox",
                 tone: "destructive",
               },
-              badges: [{ label: "Outside of sandbox", tone: "destructive" }],
             }
           : {}),
       };
@@ -785,7 +753,6 @@ export function classifyToolCall(event: AcpToolUpdateEvent): AcpDialectToolClass
         ...(detailParts
           ? {
               detail: truncatePresentationDetail(detailParts),
-              subtitle: detailParts,
             }
           : {}),
       };
@@ -822,7 +789,6 @@ export function classifyToolCall(event: AcpToolUpdateEvent): AcpDialectToolClass
         ...(description
           ? {
               detail: truncatePresentationDetail(description),
-              subtitle: description,
             }
           : {}),
       };
@@ -869,7 +835,6 @@ export function classifyToolCall(event: AcpToolUpdateEvent): AcpDialectToolClass
         ...(ids
           ? {
               detail: truncatePresentationDetail(ids),
-              subtitle: ids,
             }
           : {}),
       };
@@ -904,7 +869,6 @@ export function classifyToolCall(event: AcpToolUpdateEvent): AcpDialectToolClass
         ...(message
           ? {
               detail: truncatePresentationDetail(message.slice(0, 120)),
-              subtitle: message.slice(0, 120),
             }
           : {}),
       };
@@ -995,7 +959,6 @@ export function classifyToolCall(event: AcpToolUpdateEvent): AcpDialectToolClass
         ...(prompt
           ? {
               detail: truncatePresentationDetail(prompt.slice(0, 120)),
-              subtitle: prompt.slice(0, 120),
             }
           : {}),
       };
@@ -1106,7 +1069,6 @@ export function classifyToolCall(event: AcpToolUpdateEvent): AcpDialectToolClass
         ...(detailParts
           ? {
               detail: truncatePresentationDetail(detailParts),
-              subtitle: detailParts,
             }
           : {}),
       };
@@ -1151,7 +1113,6 @@ export function classifyToolCall(event: AcpToolUpdateEvent): AcpDialectToolClass
         ...(text && text !== firstLine
           ? {
               detail: truncatePresentationDetail(text),
-              subtitle: text.slice(0, 140),
             }
           : {}),
       };
@@ -1229,8 +1190,8 @@ export function classifyToolCall(event: AcpToolUpdateEvent): AcpDialectToolClass
 // Dialect registration
 export const antigravityAcpDialect: AcpDialect = {
   id: ANTIGRAVITY_ACP_DIALECT_ID,
-  toolIdentity: ((event: AcpToolUpdateEvent) => toolIdentity(event) ?? undefined) as any,
-  classifyToolCall: ((event: AcpToolUpdateEvent) => {
+  toolIdentity: event => toolIdentity(event) ?? undefined,
+  classifyToolCall(event) {
     const classified = classifyToolCall(event);
     // The bridge adds a name to timeline events before classification. Approval events
     // lack that name and need a tool item so the permission request carries the native ID.
@@ -1238,7 +1199,7 @@ export const antigravityAcpDialect: AcpDialect = {
       return { item: { type: "tool", tool: "invoke_subagent", args: event.rawInput }, presentation: classified.presentation };
     }
     return classified ?? undefined;
-  }) as any,
+  },
   normalizeCommandEvent,
   commandResult,
 };

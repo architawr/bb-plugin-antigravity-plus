@@ -1,4 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { BoundedMap } from "./runtime-primitives.ts";
 import { registerAntigravityAuthReload } from "./auth-reload.ts";
 import { ANTIGRAVITY_ACP_DIALECT_ID } from "./dialect.ts";
 import { emptySwarmBoardSnapshot, hostContract, swarmRpcContract } from "./swarm-contract.ts";
@@ -48,20 +49,12 @@ export default async function antigravity(bb: BbPluginApi) {
   });
 
   if (hostClient && bb.rpc?.register) {
-    const threadIdentityCache = new Map<string, CachedThreadTarget>();
+    const threadIdentityCache = new BoundedMap<string, CachedThreadTarget>(MAX_THREAD_IDENTITY_CACHE);
     let threadEventsRevision = 0;
 
     function invalidateThreadTarget(threadId: string): void {
       threadEventsRevision += 1;
       threadIdentityCache.delete(threadId);
-    }
-
-    function rememberThreadTarget(threadId: string, target: CachedThreadTarget): void {
-      if (threadIdentityCache.size >= MAX_THREAD_IDENTITY_CACHE) {
-        const oldest = threadIdentityCache.keys().next().value;
-        if (oldest) threadIdentityCache.delete(oldest);
-      }
-      threadIdentityCache.set(threadId, target);
     }
 
     async function resolveThreadTarget(
@@ -125,7 +118,7 @@ export default async function antigravity(bb: BbPluginApi) {
 
       if (!providerThreadId) return null;
       const target = { providerThreadId, hostId };
-      if (revision === threadEventsRevision) rememberThreadTarget(threadId, target);
+      if (revision === threadEventsRevision) threadIdentityCache.set(threadId, target);
       return target;
     }
 

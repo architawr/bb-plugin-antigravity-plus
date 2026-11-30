@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { closeOpenAssistantStream, rememberApprovalSetting, interceptApproval, recordSandboxEscapeToolCall } from '../host.ts';
-import { rememberSubagentSetting } from '../subagents.ts';
+import { createSubagentController } from '../subagents.ts';
+
+const subagents = createSubagentController();
 
 const options = (autoApprove, permissionEscalation = 'ask', extraProviderOptions = {}) => ({
   permissionMode: 'accept-edits', permissionScope: 'workspace', approvalReviewer: 'user', permissionEscalation,
@@ -9,7 +11,7 @@ const options = (autoApprove, permissionEscalation = 'ask', extraProviderOptions
 });
 function start(threadId, enabled, escalation, extraProviderOptions = {}) {
   const req = { method: 'thread/start', params: { threadId, cwd: process.cwd(), instructionMode: 'append', options: options(enabled, escalation, extraProviderOptions) } };
-  rememberSubagentSetting(JSON.stringify(req), req);
+  subagents.rememberAndTransformRequest(JSON.stringify(req), req);
   rememberApprovalSetting(req);
 }
 function request(threadId, payload, id = 1) {
@@ -44,7 +46,7 @@ test('approval is opt-in, isolated by thread and honors denied escalation', () =
   // - If 'deny' is available, interceptApproval intercepts to deny (returns true).
   // - If 'deny' is NOT available (only 'allow_once'), interceptApproval MUST NOT auto-approve (returns false).
   start('no-subagents', true, 'ask', { subagentsDisabled: true });
-  assert.equal(interceptApproval(request('no-subagents', approval('tool_use', ['allow_once'], 'invoke_subagent'))), false);
+  assert.equal(interceptApproval(request('no-subagents', approval('tool_use', ['allow_once'], 'invoke_subagent'), { subagents })), false);
   assert.equal(interceptApproval(request('no-subagents', approval('tool_use', ['allow_once'], 'regular_tool'))), true);
 });
 
@@ -55,7 +57,7 @@ test('promptOnSandboxEscape surfaces sandbox escape prompts even when autoApprov
   const escapeByReason = { ...approval('command'), reason: 'Command requested execution outside of sandbox' };
   const escapeByBadge = {
     ...approval('command'),
-    subject: { ...approval('command').subject, presentation: { badges: [{ label: 'Outside of sandbox', tone: 'danger' }] } },
+    subject: { ...approval('command').subject, presentation: { badge: { label: 'Outside of sandbox', tone: 'destructive', glyph: 'ShieldAlert', hint: 'Command runs outside the sandbox' } } },
   };
   const ordinary = approval('command');
 

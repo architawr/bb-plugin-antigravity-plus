@@ -1,17 +1,13 @@
-import { createHash, randomUUID } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 import { resolveAntigravityLaunchProfile } from "./cli.ts";
+import { atomicWriteFile, defaultPluginDataDir, withFileLock } from "./runtime-primitives.ts";
 
 const MISMATCH = "The Antigravity profile changed for this session. Restore its original Gemini and app data directories before retrying.";
 const STATE_ERROR = "Could not read or save the Antigravity profile binding. Check the plugin state directory and retry.";
 const SESSION_PENDING = "An Antigravity session is still opening for this thread. Retry when it is ready.";
-const LOCK_STALE_MS = 5_000;
-const LOCK_WAIT_MS = 150;
-const lockWait = new Int32Array(new SharedArrayBuffer(4));
-
 const bindingSchema = z.object({
   threadId: z.string().min(1),
   profileHash: z.string().regex(/^[0-9a-f]{64}$/),
@@ -23,21 +19,24 @@ type Binding = z.infer<typeof bindingSchema>;
 type RequestId = string | number;
 type ProfileBindingError = { id: RequestId; message: string };
 
+const requestIdSchema = z.union([z.string(), z.number()]);
 const requestSchema = z.object({
   jsonrpc: z.literal("2.0"),
-  id: z.union([z.string(), z.number()]),
-  method: z.enum(["thread/start", "thread/resume", "thread/fork", "turn/start", "thread/stop", "thread/discard"]),
+  id: requestIdSchema,
+  method: z.enum(["thread/start", "thread/resume", "thread/fork", "turn/start"]),
   params: z.object({
     threadId: z.string().min(1),
     providerThreadId: z.string().min(1).optional(),
     sourceProviderThreadId: z.string().min(1).optional(),
   }),
 });
+const releaseSchema = requestSchema.extend({
+  id: requestIdSchema.optional(),
+  method: z.enum(["thread/stop", "thread/discard"]),
+});
 
 export function defaultProfileBindingsPath(): string {
-  const dir = process.env.BB_ANTIGRAVITY_TASK_STATE_DIR?.trim() ||
-    join(homedir(), ".bb", "plugin-data", "bb-plugin-antigravity-plus");
-  return join(dir, "profile-bindings.json");
+  return join(defaultPluginDataDir(), "profile-bindings.json");
 }
 
 function isMissing(error: unknown): boolean {
@@ -53,39 +52,11 @@ function readBindings(path: string): Binding[] {
   }
 }
 
-function acquireLock(path: string): number {
-  const deadline = performance.now() + LOCK_WAIT_MS;
-  while (performance.now() < deadline) {
-    try {
-      return openSync(path, "wx", 0o600);
-    } catch (error) {
-      if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
-    }
-    try {
-      if (Date.now() - statSync(path).mtimeMs > LOCK_STALE_MS) unlinkSync(path);
-    } catch (error) {
-      if (!isMissing(error)) throw error;
-    }
-    Atomics.wait(lockWait, 0, 0, 5);
-  }
-  throw new Error("Antigravity profile bindings are locked");
-}
-
 function updateBindings(path: string, update: (bindings: Binding[]) => boolean): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const lockPath = `${path}.lock`;
-  const fd = acquireLock(lockPath);
-  const temp = `${path}.${randomUUID()}.tmp`;
-  try {
+  withFileLock(`${path}.lock`, () => {
     const bindings = readBindings(path);
-    if (!update(bindings)) return;
-    writeFileSync(temp, `${JSON.stringify({ version: 1, bindings })}\n`, { flag: "wx", mode: 0o600 });
-    renameSync(temp, path);
-  } finally {
-    try { unlinkSync(temp); } catch { /* The rename may already have moved it. */ }
-    closeSync(fd);
-    try { unlinkSync(lockPath); } catch { /* A stale lock cleanup may already have removed it. */ }
-  }
+    if (update(bindings)) atomicWriteFile(path, `${JSON.stringify({ version: 1, bindings })}\n`);
+  });
 }
 
 function matchesProfile(bindings: Binding[], threadId: string, sessionId: string | undefined, hash: string): boolean {
@@ -97,30 +68,37 @@ function matchesProfile(bindings: Binding[], threadId: string, sessionId: string
 export function createProfileBindings(path = defaultProfileBindingsPath()) {
   const pending = new Map<RequestId, { threadId: string; sessionId?: string; hash: string; appDataDir: string }>();
 
+  function clearThread(threadId: string): void {
+    for (const [reqId, opening] of pending) {
+      if (opening.threadId === threadId) pending.delete(reqId);
+    }
+  }
+
   function handleRequest(request: unknown): ProfileBindingError | undefined {
-    const parsed = requestSchema.safeParse(request);
-    if (!parsed.success) return;
-    const { id, method, params: { threadId, providerThreadId, sourceProviderThreadId } } = parsed.data;
-    if (method === "thread/stop" || method === "thread/discard") {
-      for (const [reqId, opening] of pending) {
-        if (opening.threadId === threadId) pending.delete(reqId);
-      }
-      if (method === "thread/stop") return;
-      try {
-        const bindings = readBindings(path);
-        if (providerThreadId && bindings.some(binding => binding.threadId === threadId)) {
-          updateBindings(path, records => {
-            const index = records.findIndex(binding => binding.threadId === threadId);
-            if (index < 0) return false;
-            records.splice(index, 1);
-            return true;
-          });
+    const release = releaseSchema.safeParse(request);
+    if (release.success) {
+      const { method, params: { threadId } } = release.data;
+      clearThread(threadId);
+      if (method === "thread/discard") {
+        try {
+          if (readBindings(path).some(binding => binding.threadId === threadId)) {
+            updateBindings(path, records => {
+              const index = records.findIndex(binding => binding.threadId === threadId);
+              if (index < 0) return false;
+              records.splice(index, 1);
+              return true;
+            });
+          }
+        } catch {
+          // Tolerate an unreadable state file on discard so cleanup cannot be blocked.
         }
-      } catch {
-        // Tolerate an unreadable state file on discard so cleanup cannot be blocked.
       }
       return;
     }
+
+    const parsed = requestSchema.safeParse(request);
+    if (!parsed.success) return;
+    const { id, method, params: { threadId, providerThreadId, sourceProviderThreadId } } = parsed.data;
     if ([...pending.values()].some(opening => opening.threadId === threadId)) {
       return { id, message: SESSION_PENDING };
     }
@@ -188,7 +166,10 @@ export function createProfileBindings(path = defaultProfileBindingsPath()) {
       }
     } catch {
       // Surface the persistence failure alongside the replacement identity.
-      message.params = { ...message.params, reason: `${message.params.reason} ${STATE_ERROR}`, showRuntimeNote: true };
+      const reason = typeof message.params.reason === "string" && message.params.reason.trim()
+        ? `${message.params.reason} ${STATE_ERROR}`
+        : STATE_ERROR;
+      message.params = { ...message.params, reason, showRuntimeNote: true };
       return true;
     }
     return false;
@@ -202,5 +183,10 @@ export function createProfileBindings(path = defaultProfileBindingsPath()) {
     }
   }
 
-  return { handleRequest, processStdoutMessage, getAppDataDir };
+  return {
+    handleRequest, processStdoutMessage, getAppDataDir,
+    onSessionEnded: clearThread,
+    rollbackPending(requestId: RequestId) { pending.delete(requestId); },
+    dispose() { pending.clear(); },
+  };
 }

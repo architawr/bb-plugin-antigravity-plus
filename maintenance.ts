@@ -1,3 +1,4 @@
+import { sanitizeSubprocessEnv } from "./runtime-primitives.ts";
 import { experimental_execHostFile } from "@get-bb/plugin-sdk/process";
 import { existsSync } from "node:fs";
 import {
@@ -157,7 +158,7 @@ export async function readAntigravityInstallationStatus(
   options: MaintenanceProbeOptions = {},
 ): Promise<AntigravityInstallationStatus> {
   const requested = options.command || "agy";
-  const env = options.env ?? process.env;
+  const env = sanitizeSubprocessEnv(options.env);
   const resolveCommand = options.resolveCommand ?? resolveAntigravityCommand;
   const run = options.execFile ?? experimental_execHostFile;
   const shouldCheckUpdates = options.checkUpdates === true;
@@ -299,6 +300,7 @@ export async function readAntigravityHealth(
           cwd: options.cwd,
           env: options.env,
           execFile: options.execFile,
+          resolveCommand: options.resolveCommand,
         });
     const usage = usageResult.usage as { status?: string; accountEmail?: string | null; planLabel?: string | null } | undefined;
     if (usage?.status === "unauthenticated") {

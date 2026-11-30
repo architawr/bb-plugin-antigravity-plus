@@ -1,3 +1,4 @@
+import { BoundedSet } from "./runtime-primitives.ts";
 import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -191,21 +192,13 @@ export function createAutoCompactionTracker(options?: AutoCompactionTrackerOptio
         transcriptPath: null,
         offset: 0,
         manual: null,
-        seenSteps: new Set<number>(),
+        seenSteps: new BoundedSet<number>(MAX_SEEN_STEPS),
       };
       threads.set(threadId, state);
     } else if (appDataDir) {
       state.appDataDir = appDataDir;
     }
     return state;
-  }
-
-  function rememberSeenStep(state: ThreadCompactionState, stepIndex: number): void {
-    if (state.seenSteps.size >= MAX_SEEN_STEPS) {
-      const oldest = state.seenSteps.values().next().value;
-      if (oldest !== undefined) state.seenSteps.delete(oldest);
-    }
-    state.seenSteps.add(stepIndex);
   }
 
   function bindProviderThread(state: ThreadCompactionState, providerThreadId: string): void {
@@ -268,7 +261,7 @@ export function createAutoCompactionTracker(options?: AutoCompactionTrackerOptio
       for (let i = startIndex; i < lines.length; i++) {
         const checkpoint = parseCheckpointLine(lines[i] ?? "");
         if (!checkpoint || state.seenSteps.has(checkpoint.stepIndex)) continue;
-        rememberSeenStep(state, checkpoint.stepIndex);
+        state.seenSteps.add(checkpoint.stepIndex);
         found.push(checkpoint);
       }
       return found;
@@ -444,6 +437,7 @@ export function createAutoCompactionTracker(options?: AutoCompactionTrackerOptio
     handleInboundRequest,
     processStdoutLine,
     processStdoutMessage,
+    onSessionEnded(threadId: string) { threads.delete(threadId); },
     dispose,
   };
 }

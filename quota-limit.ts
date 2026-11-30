@@ -1,3 +1,5 @@
+import { BoundedSet } from "./runtime-primitives.ts";
+
 /*
  * What: turns agy's "quota reached" reply into a failed, rate-limited turn.
  *
@@ -106,17 +108,7 @@ type Delta = { kind?: unknown; channel?: unknown; text?: unknown; status?: unkno
 export function createQuotaLimitTracker(options: { now?: () => number } = {}) {
   const now = options.now ?? Date.now;
   const threads = new Map<string, ThreadState>();
-  const blockedThreads = new Set<string>();
-
-  function rememberBlockedThread(threadId: string): void {
-    blockedThreads.delete(threadId);
-    blockedThreads.add(threadId);
-    while (blockedThreads.size > MAX_BLOCKED_THREADS) {
-      const oldest = blockedThreads.values().next().value;
-      if (oldest === undefined) break;
-      blockedThreads.delete(oldest);
-    }
-  }
+  const blockedThreads = new BoundedSet<string>(MAX_BLOCKED_THREADS);
 
   function stateFor(threadId: string): ThreadState {
     let state = threads.get(threadId);
@@ -181,7 +173,7 @@ export function createQuotaLimitTracker(options: { now?: () => number } = {}) {
           if (!blockedThreads.delete(threadId)) return undefined;
           return [{ kind: "provider.rateLimits", rateLimits: rateLimitState("allowed", null) }, delta];
         }
-        rememberBlockedThread(threadId);
+        blockedThreads.add(threadId);
         const providerTurnId = typeof delta.providerTurnId === "string" ? { providerTurnId: delta.providerTurnId } : {};
         return [
           { kind: "provider.rateLimits", rateLimits: rateLimitState("blocked", notice) },
@@ -201,6 +193,7 @@ export function createQuotaLimitTracker(options: { now?: () => number } = {}) {
 
   return {
     processDeltas,
+    onThreadStop(threadId: string) { threads.delete(threadId); },
     /** Drops everything remembered for a discarded thread. */
     forgetThread(threadId: string) {
       threads.delete(threadId);

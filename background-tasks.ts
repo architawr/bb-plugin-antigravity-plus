@@ -1,6 +1,6 @@
-import { openSync, closeSync, fstatSync, readSync, statSync, readFileSync, writeFileSync, renameSync, mkdirSync, unlinkSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { homedir } from 'node:os';
+import { openSync, closeSync, fstatSync, readSync, statSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { atomicWriteFile, defaultPluginDataDir, withFileLock } from './runtime-primitives.ts';
 import { StringDecoder } from 'node:string_decoder';
 import {
   commandOutputText, extractEventOutputText, inferAntigravityToolName, isValidBackgroundTaskId, normalizeFileUri, parseAntigravityCommandOutput,
@@ -101,8 +101,6 @@ function mergeToolEvent(previous: RecordedToolEvent | undefined, event: Recorded
  * never expected to outlive this). Configurable per tracker via `taskStateMaxAgeMs`.
  */
 const DEFAULT_TASK_STATE_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;
-const STATE_LOCK_STALE_MS = 5_000;
-const STATE_LOCK_WAIT_BUDGET_MS = 150;
 const DEFAULT_MAX_TRANSCRIPT_READ_BYTES = 256 * 1024;
 const MAX_TRANSCRIPT_CHUNKS_PER_POLL = 4;
 const MAX_TRANSCRIPT_PARTIAL_BYTES = 256 * 1024;
@@ -119,12 +117,9 @@ function boundTranscriptLine(text: string): string {
     text.slice(-(MAX_TRANSCRIPT_PARTIAL_BYTES - TRANSCRIPT_HEAD_CHARS - gap.length));
 }
 const MAX_STREAM_BUFFER_CHARS = 64 * 1024;
-const LOCK_SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
 
 export function defaultBackgroundTaskStatePath(): string {
-  const override = process.env.BB_ANTIGRAVITY_TASK_STATE_DIR?.trim();
-  const dir = override || join(homedir(), '.bb', 'plugin-data', 'bb-plugin-antigravity-plus');
-  return join(dir, 'background-tasks.json');
+  return join(defaultPluginDataDir(), 'background-tasks.json');
 }
 
 /** Loads and validates the state file. Missing or corrupt files degrade to an empty list. */
@@ -161,52 +156,18 @@ function readTaskState(path: string, maxAgeMs: number): {
 
 /** Coordinates concurrent host writers on the same machine via an atomic O_EXCL lockfile. */
 function withTaskStateLock(path: string, fn: () => boolean): boolean {
-  const lockPath = `${path}.lock`;
-  let lockFd: number | undefined;
-  const deadline = performance.now() + STATE_LOCK_WAIT_BUDGET_MS;
   try {
-    mkdirSync(dirname(path), { recursive: true });
+    return withFileLock(`${path}.lock`, fn);
   } catch {
     return false;
   }
-  for (;;) {
-    try {
-      lockFd = openSync(lockPath, 'wx');
-      break;
-    } catch (error: any) {
-      if (error?.code !== 'EEXIST') return false;
-      try {
-        const stat = statSync(lockPath);
-        if (Date.now() - stat.mtimeMs > STATE_LOCK_STALE_MS) {
-          try { unlinkSync(lockPath); } catch { /* raced with another cleaner */ }
-          continue;
-        }
-      } catch {
-        continue;
-      }
-      const remaining = Math.ceil(deadline - performance.now());
-      if (remaining <= 0) return false;
-      Atomics.wait(LOCK_SLEEP_ARRAY, 0, 0, Math.min(10, remaining));
-    }
-  }
-  try {
-    return fn();
-  } finally {
-    try { closeSync(lockFd); } catch { /* ignore */ }
-    try { unlinkSync(lockPath); } catch { /* ignore */ }
-  }
 }
 
-/** Atomic-ish write: temp file + rename, so a crash mid-write can never corrupt the state file. */
 function writeTaskState(path: string, tasks: PersistedBackgroundTask[]): boolean {
-  const temp = `${path}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
   try {
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(temp, `${JSON.stringify({ version: 1, tasks } satisfies PersistedBackgroundTaskStateFile)}\n`);
-    renameSync(temp, path);
+    atomicWriteFile(path, `${JSON.stringify({ version: 1, tasks } satisfies PersistedBackgroundTaskStateFile)}\n`);
     return true;
   } catch {
-    try { unlinkSync(temp); } catch { /* Best effort. */ }
     // Best effort: persistence trouble (missing dir permissions, full disk, ...) must never
     // crash the plugin host. Keep pending changes for the next save.
     return false;
@@ -449,7 +410,7 @@ export function createBackgroundTaskTracker(options: {
     // A failed run_command event with empty/whitespace output is the exact signature of the
     // "silent give-up" turn: record it even though no background task is registered for it.
     if (event.status === 'failed') {
-      const inferred = inferAntigravityToolName(event as any);
+      const inferred = inferAntigravityToolName(event);
       const name = inferred ?? [event.title, event.kind].find(v => typeof v === 'string' && v.trim()) ?? '';
       if (name === 'run_command' && !extractToolOutputText(event).trim()) {
         silentState(thread).emptyFailedCommand = true;
@@ -457,7 +418,7 @@ export function createBackgroundTaskTracker(options: {
     }
     if (event.status !== 'completed') return [];
     const input = event.rawInput ?? {};
-    const inferred = inferAntigravityToolName(event as any);
+    const inferred = inferAntigravityToolName(event);
     const name = (inferred && /^(run_command|schedule|invoke_subagent|manage_task|manage_subagents)$/.test(inferred) ? inferred : undefined)
       ?? [event.title, event.kind].find(v => /^(run_command|schedule|invoke_subagent|manage_task|manage_subagents)$/.test(v ?? '')) ?? '';
     const command = name === 'run_command' || name === 'schedule';
@@ -522,7 +483,7 @@ export function createBackgroundTaskTracker(options: {
    * turn boundary. Track such a call as a background task that the late result settles.
    */
   function registerOrphanCommand(thread: string, event: RecordedToolEvent): BackgroundTaskDelta[] {
-    const name = inferAntigravityToolName(event as any) ?? [event.title, event.kind].find(v => v === 'run_command');
+    const name = inferAntigravityToolName(event) ?? [event.title, event.kind].find(v => v === 'run_command');
     if (name !== 'run_command') return [];
     const input = event.rawInput ?? {};
     return registerTask(thread, {
@@ -598,11 +559,12 @@ export function createBackgroundTaskTracker(options: {
     // (after the boundary the host has already closed the turn and would drop them),
     // so the outgoing deltas are rebuilt instead of blindly appended.
     const ordered: unknown[] = [];
-    let boundarySeen = false;
+    let boundaryIndex: number | undefined;
     const warned = params.deltas.some((entry: unknown) => entry && typeof entry === 'object' && 'kind' in entry && entry.kind === 'provider.warning');
     for (const entry of params.deltas) {
       const update = entry?.noTurnFallback?.raw?.params?.update;
       const id = entry?.key?.providerItemId ?? update?.toolCallId;
+      let toolName: string | undefined;
       if (typeof id === 'string') {
         const queue = pending.get(id);
         const queued = queue?.shift();
@@ -612,6 +574,7 @@ export function createBackgroundTaskTracker(options: {
         const tools = threadTools.get(params.threadId) ?? new Map<string, RecordedToolEvent>();
         const known = tools.get(id);
         const merged = event ? mergeToolEvent(known, event) : known;
+        if (merged) toolName = inferAntigravityToolName(merged) ?? undefined;
         if (event) {
           if (!tools.has(id) && tools.size >= MAX_RETAINED_TOOLS_PER_THREAD) {
             evictOldestRetainedTool(params.threadId, tools);
@@ -635,7 +598,8 @@ export function createBackgroundTaskTracker(options: {
           });
         }
       }
-      const commandOutput = entry?.item?.type === 'command' || entry?.kind === 'command.outputSnapshot';
+      const ignoreToolOutput = entry?.item?.type === 'command' || entry?.kind === 'command.outputSnapshot' ||
+        entry?.item?.type === 'fileRead' || entry?.item?.type === 'search' || toolName === 'read_file' || toolName === 'grep_search';
       if (entry?.kind === 'item.textDelta' && typeof entry.text === 'string') {
         const combined = (streamBuffers.get(params.threadId) ?? '') + entry.text;
         streamBuffers.set(
@@ -646,7 +610,7 @@ export function createBackgroundTaskTracker(options: {
         if (entry.text.trim() && entry.channel !== 'reasoningText' && entry.channel !== 'reasoningSummary') {
           silentState(params.threadId).agentText = true;
         }
-      } else if (!commandOutput && typeof entry?.text === 'string') {
+      } else if (!ignoreToolOutput && typeof entry?.text === 'string') {
         extra.push(...inspectTextForCompletions(params.threadId, entry.text));
       }
       if (entry?.kind === 'item.textClose' || entry?.kind === 'turn.boundary') {
@@ -667,18 +631,18 @@ export function createBackgroundTaskTracker(options: {
           silentState(params.threadId).emptyFailedCommand = true;
         }
       }
-      if (entry?.kind === 'turn.boundary' && !boundarySeen) {
-        boundarySeen = true;
+      if (entry?.kind === 'turn.boundary' && boundaryIndex === undefined) {
         const injectedText = handleTurnBoundary(params.threadId, entry?.status);
         if (typeof injectedText === 'string') ordered.push(...silentTurnInjection(injectedText));
+        boundaryIndex = ordered.length;
       }
       ordered.push(entry);
-      if (commandOutput) continue;
+      if (ignoreToolOutput) continue;
       for (const text of [entry?.resultText, entry?.aggregatedOutput, entry?.message, entry?.delta?.text, entry?.item?.output, entry?.item?.text]) {
         if (typeof text === 'string') extra.push(...inspectTextForCompletions(params.threadId, text));
       }
     }
-    ordered.push(...extra);
+    ordered.splice(boundaryIndex ?? ordered.length, 0, ...extra);
     if (ordered.length === params.deltas.length) return false;
     params.deltas = ordered;
     return true;
@@ -703,6 +667,7 @@ export function createBackgroundTaskTracker(options: {
       return [processStdoutMessage(message) ? JSON.stringify(message) : line];
     },
     handleInboundRequest,
+    onSessionEnded(threadId: string) { clearThread(threadId); },
     dispose() {
       if (disposed) return;
       flushPendingWrites();

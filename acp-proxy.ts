@@ -61,9 +61,11 @@
  *   (it has no `acp` subcommand) the proxy's "run agy update" explanation leads the error bb shows.
  */
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, unlinkSync, utimesSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
+import { z } from "zod";
+import { atomicWriteFile, BoundedMap, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
 import { forkAgyConversation, resolveAgyAppDataDir, type SqliteDatabaseClass } from "./agy-fork.ts";
 import { BB_ANTIGRAVITY_AUTH_STATE_ENV, readAgyAuthStateStamp } from "./auth-state.ts";
 
@@ -167,10 +169,12 @@ function pendingInstructionsFile(stateDir: string | undefined, threadId: unknown
   return stateDir && isSafeProxyStateId(threadId) ? join(stateDir, PENDING_DIR_NAME, `${threadId}.json`) : undefined;
 }
 
-interface PendingLaunchRecord {
-  instructions?: string;
-  requireRestore?: boolean;
-}
+const pendingLaunchSchema = z.strictObject({
+  version: z.literal(1),
+  instructions: z.string().optional(),
+  requireRestore: z.boolean().optional(),
+});
+type PendingLaunchRecord = Omit<z.infer<typeof pendingLaunchSchema>, "version">;
 
 /** Stages fresh launch instructions / restore guards for a resumed, forked, or auth-reloaded thread. */
 function writePendingLaunch(
@@ -180,23 +184,10 @@ function writePendingLaunch(
 ): boolean {
   const file = pendingInstructionsFile(stateDir, threadId);
   if (!file || !stateDir) return false;
-  const pendingDir = join(stateDir, PENDING_DIR_NAME);
-  const temp = `${file}.${process.pid}.tmp`;
   try {
-    mkdirSync(pendingDir, { recursive: true, mode: 0o700 });
-    writeFileSync(
-      temp,
-      `${JSON.stringify({
-        version: 1,
-        ...(record.instructions !== undefined ? { instructions: record.instructions } : {}),
-        ...(record.requireRestore ? { requireRestore: true } : {}),
-      })}\n`,
-      { mode: 0o600 },
-    );
-    renameSync(temp, file);
+    atomicWriteFile(file, `${JSON.stringify({ version: 1, ...record })}\n`);
     return true;
   } catch {
-    try { unlinkSync(temp); } catch { /* Best effort. */ }
     return false;
   }
 }
@@ -208,23 +199,30 @@ function clearPendingInstructions(stateDir: string | undefined, threadId: unknow
 }
 
 /** Reads and unlinks staged launch state for this proxy's thread, if present. */
-function consumePendingLaunch(stateDir: string | undefined, threadId: unknown): PendingLaunchRecord {
+function consumePendingLaunch(
+  stateDir: string | undefined,
+  threadId: unknown,
+  log: (message: string) => void,
+): PendingLaunchRecord {
   const file = pendingInstructionsFile(stateDir, threadId);
   if (!file) return {};
-  const result: PendingLaunchRecord = {};
   try {
-    const parsed = JSON.parse(readFileSync(file, "utf8"));
-    if (parsed?.version === 1) {
-      if (typeof parsed.instructions === "string" && parsed.instructions.trim().length > 0) {
-        result.instructions = parsed.instructions;
-      }
-      if (parsed.requireRestore === true) {
-        result.requireRestore = true;
-      }
-    }
-  } catch {}
-  try { rmSync(file, { force: true }); } catch { /* Best effort. */ }
-  return result;
+    if (!lstatSync(file).isFile()) throw new Error("Invalid pending launch file type");
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return {};
+    log("could not read pending launch state; requiring session restore");
+    try { unlinkSync(file); } catch { /* Best effort. */ }
+    return { requireRestore: true };
+  }
+  try {
+    const { instructions, requireRestore } = pendingLaunchSchema.parse(JSON.parse(readFileSync(file, "utf8")));
+    return { instructions: instructions?.trim() ? instructions : undefined, requireRestore };
+  } catch {
+    log("could not read pending launch state; requiring session restore");
+    return { requireRestore: true };
+  } finally {
+    try { unlinkSync(file); } catch { /* Best effort. */ }
+  }
 }
 
 function parseSkillRoots(roots: unknown): ConfiguredSkillRoot[] | undefined {
@@ -273,16 +271,6 @@ function readAuthEpochMarker(envVars: unknown): string | undefined {
 function hasNonEmptyCallerEnv(envVars: unknown): envVars is Record<string, unknown> {
   if (!envVars || typeof envVars !== "object" || Array.isArray(envVars)) return false;
   return Object.keys(envVars).some(key => key !== BB_ANTIGRAVITY_AUTH_STATE_ENV);
-}
-
-function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, limit = MAX_TRACKED_AUTH_THREADS): void {
-  if (map.has(key)) map.delete(key);
-  map.set(key, value);
-  while (map.size > limit) {
-    const oldest = map.keys().next().value;
-    if (oldest === undefined) break;
-    map.delete(oldest);
-  }
 }
 
 function setEnvValue(envVars: Record<string, unknown>, key: string, value: string | undefined): void {
@@ -382,8 +370,23 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
   // Unbounded for loaded workers (deleted on thread/stop and thread/discard, or replaced on a new start/resume).
   const liveThreads = new Map<string, LiveThreadState>();
   // Bounded baseline retained across thread/stop so released threads still detect auth changes on thread/resume.
-  const releasedThreads = new Map<string, ReleasedThreadBaseline>();
+  const releasedThreads = new BoundedMap<string, ReleasedThreadBaseline>(MAX_TRACKED_AUTH_THREADS);
   const pendingAuthByRequestId = new Map<string | number, { threadId: string; state: LiveThreadState }>();
+
+  function clearPendingAuth(threadId: string): void {
+    for (const [requestId, pending] of pendingAuthByRequestId) {
+      if (pending.threadId === threadId) pendingAuthByRequestId.delete(requestId);
+    }
+  }
+
+  function releaseThread(threadId: string): void {
+    const live = liveThreads.get(threadId);
+    if (live?.hostAuthState !== undefined) {
+      releasedThreads.set(threadId, { hostAuthState: live.hostAuthState, appDataDir: live.appDataDir });
+    }
+    liveThreads.delete(threadId);
+    clearPendingAuth(threadId);
+  }
 
   const stageForThread = (
     record: Record<string, any>,
@@ -426,21 +429,8 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
       const threadId = isSafeProxyStateId(params.threadId) ? params.threadId : undefined;
       if (method === "thread/stop" || method === "thread/discard") {
         if (threadId) {
-          const live = liveThreads.get(threadId);
-          liveThreads.delete(threadId);
-          for (const [reqId, pending] of pendingAuthByRequestId) {
-            if (pending.threadId === threadId) pendingAuthByRequestId.delete(reqId);
-          }
-          if (method === "thread/stop") {
-            if (live?.hostAuthState !== undefined) {
-              setBoundedMapEntry(releasedThreads, threadId, {
-                hostAuthState: live.hostAuthState,
-                appDataDir: live.appDataDir,
-              });
-            }
-          } else {
-            releasedThreads.delete(threadId);
-          }
+          releaseThread(threadId);
+          if (method === "thread/discard") releasedThreads.delete(threadId);
         }
         clearPendingInstructions(stateDir, params.threadId);
         return undefined;
@@ -452,6 +442,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
       const reqId = typeof record.id === "string" || typeof record.id === "number" ? record.id : undefined;
 
       if (method === "thread/start") {
+        clearPendingAuth(threadId);
         const callerHadEnvVars = hasNonEmptyCallerEnv(envVars);
         const appDataDir = resolveAppDataDir(record);
         const hostAuthState = readStamp(appDataDir);
@@ -560,6 +551,25 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
       return undefined;
     },
 
+    onSessionEnded(threadId: string, stateDir?: string): void {
+      releaseThread(threadId);
+      clearPendingInstructions(stateDir, threadId);
+    },
+
+    rollbackPending(requestId: string | number, stateDir?: string): void {
+      const pending = pendingAuthByRequestId.get(requestId);
+      if (!pending) return;
+      pendingAuthByRequestId.delete(requestId);
+      clearPendingInstructions(stateDir, pending.threadId);
+    },
+
+    dispose(): void {
+      configuredSkillRoots = undefined;
+      liveThreads.clear();
+      releasedThreads.clear();
+      pendingAuthByRequestId.clear();
+    },
+
     processStdoutMessage(message: unknown): void {
       if (!message || typeof message !== "object" || Array.isArray(message)) return;
       const record = message as Record<string, any>;
@@ -601,6 +611,7 @@ export function createInstructionStore(
       const file = fileFor(sessionId);
       if (!file) return undefined;
       try {
+        if (!lstatSync(file).isFile()) return undefined;
         const parsed = JSON.parse(readFileSync(file, "utf8"));
         if (parsed?.version === 1 && typeof parsed.instructions === "string") {
           memory.set(sessionId, parsed.instructions);
@@ -613,13 +624,9 @@ export function createInstructionStore(
       memory.set(sessionId, instructions);
       const file = fileFor(sessionId);
       if (!file || !dir) return;
-      const temp = `${file}.${process.pid}.tmp`;
       try {
-        mkdirSync(dir, { recursive: true, mode: 0o700 });
-        writeFileSync(temp, `${JSON.stringify({ version: 1, instructions, appDataDir })}\n`, { mode: 0o600 });
-        renameSync(temp, file);
+        atomicWriteFile(file, `${JSON.stringify({ version: 1, instructions, appDataDir })}\n`);
       } catch (error) {
-        try { unlinkSync(temp); } catch { /* Best effort. */ }
         log(`could not persist instructions for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
       }
     },
@@ -644,7 +651,8 @@ export function pruneInstructionStore(dir: string, appDataDir: string, now = Dat
     if (!sessionId || !SESSION_ID_PATTERN.test(sessionId)) continue;
     const file = join(dir, name);
     try {
-      if (now - statSync(file).mtimeMs < minAgeMs) continue;
+      const stat = lstatSync(file);
+      if (!stat.isFile() || now - stat.mtimeMs < minAgeMs) continue;
       if (existsSync(join(conversationsDir, `${sessionId}.db`))) continue;
       const record = JSON.parse(readFileSync(file, "utf8"));
       if (record?.version !== 1 || record.appDataDir !== appDataDir) continue;
@@ -654,11 +662,13 @@ export function pruneInstructionStore(dir: string, appDataDir: string, now = Dat
   }
   const pendingDir = join(dir, PENDING_DIR_NAME);
   try {
+    if (!lstatSync(pendingDir).isDirectory()) return removed;
     for (const name of readdirSync(pendingDir)) {
       if (!name.endsWith(".json")) continue;
       const file = join(pendingDir, name);
       try {
-        if (now - statSync(file).mtimeMs >= PENDING_MAX_AGE_MS) rmSync(file, { force: true });
+        const stat = lstatSync(file);
+        if (stat.isFile() && now - stat.mtimeMs >= PENDING_MAX_AGE_MS) rmSync(file, { force: true });
       } catch {}
     }
   } catch {}
@@ -1112,10 +1122,9 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
   const appDataDir = resolveAgyAppDataDir(args);
   const stateDir = process.env[AGY_ACP_PROXY_STATE_DIR_ENV] || undefined;
   const threadId = process.env[AGY_ACP_PROXY_THREAD_ID_ENV] || undefined;
-  const pendingLaunch = disabled ? {} : consumePendingLaunch(stateDir, threadId);
+  const pendingLaunch = disabled ? {} : consumePendingLaunch(stateDir, threadId, log);
   if (stateDir && !disabled) setImmediate(() => pruneInstructionStore(stateDir, appDataDir));
-  const childEnv = { ...process.env };
-  delete childEnv.ELECTRON_RUN_AS_NODE;
+  const childEnv = sanitizeSubprocessEnv();
   const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"], env: childEnv, shell: false });
   // Hold agy's stderr until it answers (or briefly), so an outdated-CLI explanation can lead the error bb shows.
   let answered = false;
@@ -1143,14 +1152,24 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
     log,
   });
   createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line => {
-    proxy.fromClient(line);
+    try {
+      proxy.fromClient(line);
+    } catch {
+      log("could not process client line; forwarding it unchanged");
+      child.stdin.write(`${line}\n`);
+    }
   });
   createInterface({ input: child.stdout, crlfDelay: Infinity }).on("line", line => {
     if (!answered) {
       answered = true;
       releaseStderr();
     }
-    proxy.fromAgent(line);
+    try {
+      proxy.fromAgent(line);
+    } catch {
+      log("could not process agent line; forwarding it unchanged");
+      toClient(line);
+    }
   });
   process.stdin.on("end", () => child.stdin.end());
   child.stdin.on("error", () => {});

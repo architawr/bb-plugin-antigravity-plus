@@ -116,6 +116,7 @@ export function forkAgyConversation(
   log: (message: string) => void = () => {},
 ): string {
   if (!UUID_PATTERN.test(sourceId)) throw new Error(`not an Antigravity conversation id: ${sourceId}`);
+  if (!UUID_PATTERN.test(newId)) throw new Error("Invalid Antigravity fork conversation id");
   const conversations = join(appDataDir, "conversations");
   const sourcePath = join(conversations, `${sourceId}.db`);
   if (!existsSync(sourcePath)) throw new Error(`Antigravity conversation not found: ${sourceId}`);

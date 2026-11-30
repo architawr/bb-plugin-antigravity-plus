@@ -7,7 +7,8 @@ import { ANTIGRAVITY_ACP_DIALECT_ID, applyThreadCommandDescriptionMessage, onToo
 import { jsonlOutput, presentModeControlMessage } from "./mode-controls.ts";
 import { mapPromptMode } from "./prompt-mode.ts";
 import { createProfileBindings } from "./profile-bindings.ts";
-import { interceptSubagentApprovalMessage, isSubagentApprovalForDisabledThread, transformSubagentRequest } from "./subagents.ts";
+import { createSubagentController } from "./subagents.ts";
+import { BoundedSet, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
 import { readSwarmBoard } from "./swarm-board.ts";
 import { hostContract } from "./swarm-contract.ts";
 import { readAntigravityProviderUsage } from "./usage.ts";
@@ -65,28 +66,20 @@ function getBackgroundTaskTracker() {
   return trackerInstance;
 }
 
-const unscopedSandboxEscapeIds = new Set<string>();
-const sandboxEscapeByThread = new Map<string, Set<string>>();
+const unscopedSandboxEscapeIds = new BoundedSet<string>(MAX_TRACKED_SANDBOX_ESCAPES);
+const sandboxEscapeByThread = new Map<string, BoundedSet<string>>();
 const threadCwds = new Map<string, string>();
 const openAssistantStreams = new Set<string>();
 
 function rememberUnscopedSandboxEscape(toolCallId: string): void {
-  if (unscopedSandboxEscapeIds.size >= MAX_TRACKED_SANDBOX_ESCAPES) {
-    const oldest = unscopedSandboxEscapeIds.values().next().value;
-    if (oldest) unscopedSandboxEscapeIds.delete(oldest);
-  }
   unscopedSandboxEscapeIds.add(toolCallId);
 }
 
 function rememberThreadSandboxEscape(threadId: string, itemId: string): void {
   let set = sandboxEscapeByThread.get(threadId);
   if (!set) {
-    set = new Set<string>();
+    set = new BoundedSet<string>(MAX_TRACKED_SANDBOX_ESCAPES);
     sandboxEscapeByThread.set(threadId, set);
-  }
-  if (set.size >= MAX_TRACKED_SANDBOX_ESCAPES) {
-    const oldest = set.values().next().value;
-    if (oldest) set.delete(oldest);
   }
   set.add(itemId);
 }
@@ -105,18 +98,18 @@ function recordSandboxEscapeDeltas(message: any): void {
   for (const delta of params.deltas) {
     const presentation = delta?.presentation;
     if (!presentation || typeof presentation !== "object") continue;
-    const hasBadge =
-      (typeof presentation.badge?.label === "string" && /outside\s+(?:of\s+)?sandbox/i.test(presentation.badge.label)) ||
-      (Array.isArray(presentation.badges) &&
-        presentation.badges.some((b: any) => typeof b?.label === "string" && /outside\s+(?:of\s+)?sandbox/i.test(b.label)));
+    const hasBadge = isSandboxEscapeBadge(presentation.badge);
     if (!hasBadge) continue;
     const itemId =
-      typeof delta.providerItemId === "string" && delta.providerItemId.length > 0
-        ? delta.providerItemId
+      typeof delta.key?.providerItemId === "string" && delta.key.providerItemId.length > 0
+        ? delta.key.providerItemId
         : typeof delta.item?.id === "string" && delta.item.id.length > 0
           ? delta.item.id
           : null;
-    if (itemId) rememberThreadSandboxEscape(params.threadId, itemId);
+    if (itemId) {
+      unscopedSandboxEscapeIds.delete(itemId);
+      rememberThreadSandboxEscape(params.threadId, itemId);
+    }
   }
 }
 
@@ -129,15 +122,6 @@ if (!isAcpProxyProcess) {
     }
     getBackgroundTaskTracker().recordToolEvent({ ...event, rawInput: rawInput ?? undefined });
   });
-}
-
-function sanitizeProbeEnv(env: Record<string, string | undefined>): Record<string, string> {
-  const result: Record<string, string> = {};
-  for (const [key, value] of Object.entries(env)) {
-    if (key === "ELECTRON_RUN_AS_NODE" || typeof value !== "string") continue;
-    result[key] = value;
-  }
-  return result;
 }
 
 function parseMaintenanceRequest(parsed: unknown): {
@@ -232,22 +216,6 @@ function warnIfNativeAutoUnavailable(request: any): void {
 }
 
 export function rememberApprovalSetting(request: any) {
-  if (request?.method === "thread/stop" || request?.method === "thread/discard") {
-    const threadId = request?.params?.threadId;
-    if (typeof threadId === "string") {
-      autoApproveThreads.delete(threadId);
-      promptOnSandboxEscapeThreads.delete(threadId);
-      commandDescriptionsThreads.delete(threadId);
-      sandboxEscapeByThread.delete(threadId);
-      threadCwds.delete(threadId);
-      openAssistantStreams.delete(threadId);
-      nativeAutoOffered.delete(threadId);
-      nativeAutoWarned.delete(threadId);
-      // A stopped thread can resume and still needs its blocked quota snapshot cleared later.
-      if (request.method === "thread/discard") quotaLimits?.forgetThread(threadId);
-    }
-    return;
-  }
   const method = request?.method;
   const params = request?.params;
   if (!params || typeof params !== "object" || typeof params.threadId !== "string") return;
@@ -305,9 +273,6 @@ function applyAntigravityDefaults(line: string, parsed: unknown): { line: string
   const providerOptions = options?.providerOptions && typeof options.providerOptions === "object" && !Array.isArray(options.providerOptions)
     ? (options.providerOptions as Record<string, any>)
     : null;
-  if (typeof params.threadId === "string" && typeof providerOptions?.commandDescriptionsEnabled === "boolean") {
-    commandDescriptionsThreads.set(params.threadId, providerOptions.commandDescriptionsEnabled);
-  }
   if (providerOptions && (!providerOptions.acpDialect || providerOptions.acpDialect === "acp")) {
     const updated = {
       ...record,
@@ -332,6 +297,10 @@ function isPathOutsideWorkspace(writeScope: string, workspaceCwd: string): boole
   return rel === ".." || rel.startsWith("../") || rel.startsWith("..\\") || isAbsolute(rel);
 }
 
+function isSandboxEscapeBadge(badge: { label?: unknown } | undefined): boolean {
+  return typeof badge?.label === "string" && /outside\s+(?:of\s+)?sandbox/i.test(badge.label);
+}
+
 function isSandboxEscapeApproval(payload: any, threadId?: string): boolean {
   const itemId = typeof payload?.subject?.itemId === "string" ? payload.subject.itemId : null;
   if (itemId) {
@@ -340,8 +309,7 @@ function isSandboxEscapeApproval(payload: any, threadId?: string): boolean {
   }
   const reason = typeof payload?.reason === "string" ? payload.reason : "";
   if (/\b(?:outside\s+(?:of\s+)?sandbox|bypass\s*sandbox|sandbox\s+escape)\b/i.test(reason)) return true;
-  const badges = payload?.subject?.presentation?.badges;
-  if (Array.isArray(badges) && badges.some((b: any) => typeof b?.label === "string" && /outside\s+(?:of\s+)?sandbox/i.test(b.label))) return true;
+  if (isSandboxEscapeBadge(payload?.subject?.presentation?.badge)) return true;
   if (payload?.subject?.rawInput?.BypassSandbox === true) return true;
   if (
     payload?.subject?.kind === "file_change" &&
@@ -355,16 +323,29 @@ function isSandboxEscapeApproval(payload: any, threadId?: string): boolean {
   return false;
 }
 
-export function interceptApproval(line: string): boolean {
-  let message: any;
-  try { message = JSON.parse(line); } catch { return false; }
-  return interceptApprovalMessage(message);
+function replyToAcpBridge(line: string): void {
+  queueMicrotask(() => experimental_acpProviderBridge.handleLine(line));
 }
 
-function interceptApprovalMessage(message: any): boolean {
+const subagentController = createSubagentController({ replyToBridge: replyToAcpBridge });
+
+export function interceptApproval(
+  line: string,
+  { subagents = subagentController, reply = replyToAcpBridge } = {},
+): boolean {
+  let message: any;
+  try { message = JSON.parse(line); } catch { return false; }
+  return interceptApprovalMessage(message, subagents, reply);
+}
+
+function interceptApprovalMessage(
+  message: any,
+  subagents = subagentController,
+  reply = replyToAcpBridge,
+): boolean {
   if (message?.method !== "interaction/request") return false;
-  if (interceptSubagentApprovalMessage(message)) return true;
-  if (isSubagentApprovalForDisabledThread(message)) return false;
+  if (subagents.interceptSubagentApprovalMessage(message)) return true;
+  if (subagents.isSubagentApprovalForDisabledThread(message)) return false;
   const threadId = message?.params?.threadId;
   if (message?.jsonrpc !== "2.0" || message.method !== "interaction/request" ||
       (typeof message.id !== "string" && typeof message.id !== "number") ||
@@ -383,9 +364,7 @@ function interceptApprovalMessage(message: any): boolean {
   const decisions = payload.availableDecisions;
   const decision = decisions.includes("allow_once") ? "allow_once" : decisions.includes("allow_for_session") ? "allow_for_session" : null;
   if (!decision) return false;
-  queueMicrotask(() => experimental_acpProviderBridge.handleLine(JSON.stringify({
-    jsonrpc: "2.0", id: message.id, result: { decision, grantedPermissions: null },
-  })));
+  reply(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { decision, grantedPermissions: null } }));
   return true;
 }
 
@@ -426,10 +405,16 @@ export function closeOpenAssistantStream<Delta extends { kind?: string; channel?
   return ordered ?? deltas;
 }
 
+let openingIdentityThread: string | undefined;
+
 function processBridgeOutputLine(line: string): string[] {
   let message;
   try { message = JSON.parse(line); } catch { return [line]; }
 
+  const justOpened = openingIdentityThread;
+  openingIdentityThread = message?.method === "thread/identity" && typeof message.params?.threadId === "string"
+    ? message.params.threadId
+    : undefined;
   if (interceptApprovalMessage(message)) return [];
   getSessionInstructions().processStdoutMessage(message);
   recordNativeModes(message);
@@ -450,6 +435,13 @@ function processBridgeOutputLine(line: string): string[] {
   // Run after quotaLimits so synthetic auto-compaction items never clear a buffered
   // quota notice, and so quota exhaustion during manual /compact closes as failed.
   const compactionChanged = getAutoCompactionTracker().processStdoutMessage(message);
+  if (message?.method === "thread/delta" && typeof params?.threadId === "string" && Array.isArray(params.deltas)) {
+    // The SDK emits identity then reset when a new worker opens. Keep the state staged for that worker.
+    if (params.deltas.some((delta: { kind?: unknown }) => delta?.kind === "session.ended" ||
+      (delta?.kind === "session.reset" && justOpened !== params.threadId))) {
+      notifyThreadLifecycle("onSessionEnded", params.threadId);
+    }
+  }
   return [profileChanged || modesChanged || descriptionsChanged || compactionChanged || tasksChanged || streamChanged
     ? JSON.stringify(message)
     : line];
@@ -467,16 +459,146 @@ function ensureStdoutFilter() {
     output.write(chunk, encodingOrCallback, callback)) as typeof process.stdout.write;
 }
 
-function disposeTracker() {
-  trackerInstance?.dispose();
-  autoCompactionInstance?.dispose();
+interface ThreadLifecycle {
+  onThreadStop?(threadId: string): void;
+  onThreadDiscard?(threadId: string): void;
+  onSessionEnded?(threadId: string): void;
+  dispose(): void;
+}
+
+const hostThreadCollections = [
+  autoApproveThreads, promptOnSandboxEscapeThreads, commandDescriptionsThreads,
+  sandboxEscapeByThread, threadCwds, openAssistantStreams, nativeAutoOffered, nativeAutoWarned,
+];
+function clearHostThread(threadId: string): void {
+  for (const collection of hostThreadCollections) collection.delete(threadId);
+}
+const hostThreadState: ThreadLifecycle = {
+  onThreadStop: clearHostThread,
+  onThreadDiscard: clearHostThread,
+  onSessionEnded: clearHostThread,
+  dispose() {
+    for (const collection of hostThreadCollections) collection.clear();
+    unscopedSandboxEscapeIds.clear();
+    openingIdentityThread = undefined;
+  },
+};
+
+function threadLifecycles(): readonly (ThreadLifecycle | null | undefined)[] {
+  return [
+    hostThreadState,
+    subagentController,
+    profileBindings,
+    sessionInstructions && {
+      onSessionEnded: threadId => sessionInstructions?.onSessionEnded(threadId, proxyStateDir),
+      dispose: sessionInstructions.dispose,
+    },
+    autoCompactionInstance,
+    trackerInstance,
+    quotaLimits && { ...quotaLimits, onThreadDiscard: quotaLimits.forgetThread, onSessionEnded: quotaLimits.onThreadStop },
+  ];
+}
+
+function notifyThreadLifecycle(event: Exclude<keyof ThreadLifecycle, "dispose">, threadId: string): void {
+  for (const tracker of threadLifecycles()) tracker?.[event]?.(threadId);
+}
+
+function disposeTracker(): void {
+  for (const tracker of threadLifecycles()) tracker?.dispose();
+  trackerInstance = null;
+  autoCompactionInstance = null;
   profileBindings = undefined;
   sessionInstructions = undefined;
-  quotaLimits?.dispose();
   quotaLimits = undefined;
-  openAssistantStreams.clear();
-  nativeAutoOffered.clear();
-  nativeAutoWarned.clear();
+  proxyStateDir = undefined;
+  proxyHostCacheDir = undefined;
+}
+
+function writeRequestError({ id, message }: { id: string | number; message: string }): void {
+  const write = rawStdoutWrite ?? process.stdout.write.bind(process.stdout);
+  write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32000, message } })}\n`);
+}
+
+function handleMaintenanceRequest(maintenanceRequest: NonNullable<ReturnType<typeof parseMaintenanceRequest>>): void {
+  const write = rawStdoutWrite ?? process.stdout.write.bind(process.stdout);
+  const probeOptions = {
+    command: maintenanceRequest.command,
+    cwd: maintenanceRequest.cwd,
+    env: sanitizeSubprocessEnv({ ...process.env, ...maintenanceRequest.env }),
+    resolveCommand: (command: string, options?: { cwd?: string; env?: NodeJS.ProcessEnv }) =>
+      resolveAntigravityCommand(command, command === "agy" ? { env: process.env } : options),
+  };
+  if (maintenanceRequest.method === "provider/usage") {
+    void readAntigravityProviderUsage(probeOptions).then(result => {
+      write(`${JSON.stringify({ jsonrpc: "2.0", id: maintenanceRequest.id, result })}\n`);
+    }).catch(error => {
+      const result = {
+        supported: true,
+        usage: {
+          status: "error",
+          message: error instanceof Error ? error.message : "Antigravity CLI usage could not be collected.",
+          planLabel: null,
+          accountEmail: null,
+        },
+      };
+      write(`${JSON.stringify({ jsonrpc: "2.0", id: maintenanceRequest.id, result })}\n`);
+    });
+    return;
+  }
+  if (maintenanceRequest.method === "provider/health") {
+    void readAntigravityHealth(probeOptions).then(result => {
+      write(`${JSON.stringify({ jsonrpc: "2.0", id: maintenanceRequest.id, result })}\n`);
+    }).catch(error => {
+      write(`${JSON.stringify({
+        jsonrpc: "2.0",
+        id: maintenanceRequest.id,
+        result: {
+          supported: true,
+          health: {
+            status: "unknown",
+            statusMessage: error instanceof Error ? error.message : "Antigravity CLI health check failed.",
+            accountEmail: null,
+            planLabel: null,
+            installedVersion: null,
+            minimumSupportedVersion: MINIMUM_SUPPORTED_AGY_VERSION,
+            canInstall: false,
+            canUpdate: false,
+            loginCommand: AGY_LOGIN_COMMAND,
+            localLoginCommand: AGY_LOGIN_COMMAND,
+          },
+        },
+      })}\n`);
+    });
+    return;
+  }
+  if (maintenanceRequest.method === "provider/installation/status") {
+    void readAntigravityInstallationStatus({
+      ...probeOptions,
+      checkUpdates: maintenanceRequest.checkUpdates ?? true,
+    }).then(result => {
+      write(`${JSON.stringify({ jsonrpc: "2.0", id: maintenanceRequest.id, result })}\n`);
+    }).catch(error => {
+      write(`${JSON.stringify({
+        jsonrpc: "2.0",
+        id: maintenanceRequest.id,
+        error: { code: -32000, message: error instanceof Error ? error.message : "Failed to inspect Antigravity CLI installation." },
+      })}\n`);
+    });
+    return;
+  }
+  if (maintenanceRequest.method === "provider/installation/run") {
+    const action = maintenanceRequest.action ?? "update";
+    void planAntigravityInstallationRun(action, probeOptions).then(result => {
+      write(`${JSON.stringify({ jsonrpc: "2.0", id: maintenanceRequest.id, result })}\n`);
+    }).catch(error => {
+      write(`${JSON.stringify({
+        jsonrpc: "2.0",
+        id: maintenanceRequest.id,
+        result: { available: false, message: error instanceof Error ? error.message : "Failed to plan Antigravity CLI maintenance." },
+      })}\n`);
+    });
+    return;
+  }
 }
 
 export const experimental_providerBridge = {
@@ -494,139 +616,68 @@ export const experimental_providerBridge = {
   },
   onClose() {
     disposeTracker();
-    (experimental_acpProviderBridge as any).onClose?.();
+    experimental_acpProviderBridge.onClose?.();
   },
   onSigterm() {
     disposeTracker();
-    (experimental_acpProviderBridge as any).onSigterm?.();
+    experimental_acpProviderBridge.onSigterm?.();
   },
   onSigint() {
     disposeTracker();
-    (experimental_acpProviderBridge as any).onSigint?.();
+    experimental_acpProviderBridge.onSigint?.();
   },
   handleLine(line: string) {
     ensureStdoutFilter();
     let parsed: unknown;
     try { parsed = JSON.parse(line); } catch { parsed = null; }
-    const profileError = getProfileBindings().handleRequest(parsed);
-    if (profileError) {
-      const write = rawStdoutWrite ?? process.stdout.write.bind(process.stdout);
-      const { id, message } = profileError;
-      write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32000, message } })}\n`);
-      return;
-    }
-    resolveAntigravityLaunchSpec(parsed, { hostFile, stateDir: proxyStateDir, hostCacheDir: proxyHostCacheDir });
-    const sessionError = getSessionInstructions().handleInboundRequest(parsed, proxyStateDir);
-    if (sessionError) {
-      const write = rawStdoutWrite ?? process.stdout.write.bind(process.stdout);
-      const { id, message } = sessionError;
-      const errorResponse = { jsonrpc: "2.0", id, error: { code: -32000, message } };
-      getProfileBindings().processStdoutMessage(errorResponse);
-      write(`${JSON.stringify(errorResponse)}\n`);
-      return;
-    }
-    if (parsed !== null) line = JSON.stringify(parsed);
-    const withDefaults = applyAntigravityDefaults(line, parsed);
-    const subagentTransformed = transformSubagentRequest(withDefaults.line, withDefaults.parsed);
-    rememberApprovalSetting(subagentTransformed.parsed);
-    const maintenanceRequest = parseMaintenanceRequest(subagentTransformed.parsed);
-    if (maintenanceRequest !== null) {
-      const write = rawStdoutWrite ?? process.stdout.write.bind(process.stdout);
-      const probeOptions = {
-        command: maintenanceRequest.command,
-        cwd: maintenanceRequest.cwd,
-        env: sanitizeProbeEnv({ ...process.env, ...maintenanceRequest.env }),
-        resolveCommand: (command: string, options?: { cwd?: string; env?: NodeJS.ProcessEnv }) =>
-          resolveAntigravityCommand(command, command === "agy" ? { env: process.env } : options),
-      };
-      if (maintenanceRequest.method === "provider/usage") {
-        void readAntigravityProviderUsage(probeOptions).then(result => {
-          write(`${JSON.stringify({ jsonrpc: "2.0", id: maintenanceRequest.id, result })}\n`);
-        }).catch(error => {
-          const result = {
-            supported: true,
-            usage: {
-              status: "error",
-              message: error instanceof Error ? error.message : "Antigravity CLI usage could not be collected.",
-              planLabel: null,
-              accountEmail: null,
-            },
-          };
-          write(`${JSON.stringify({ jsonrpc: "2.0", id: maintenanceRequest.id, result })}\n`);
-        });
-        return;
+    // Admission checks the original launch profile before the request can change runtime state.
+    const profile = getProfileBindings();
+    const profileError = profile.handleRequest(parsed);
+    if (profileError) return writeRequestError(profileError);
+
+    const request = parsed as { id?: unknown; method?: unknown; params?: { threadId?: unknown } } | null;
+    const id = request?.id;
+    const hasRequestId = typeof id === "string" || typeof id === "number";
+    try {
+      // Enrichment must finish before we persist the instructions a new worker will read.
+      const defaults = applyAntigravityDefaults(line, parsed);
+      const enriched = subagentController.rememberAndTransformRequest(defaults.line, defaults.parsed).parsed;
+      rememberApprovalSetting(enriched);
+      const maintenanceRequest = parseMaintenanceRequest(enriched);
+      if (maintenanceRequest) return handleMaintenanceRequest(maintenanceRequest);
+
+      // Stage the launch and forward the final JSON-RPC request to the SDK.
+      const coordinator = getSessionInstructions();
+      resolveAntigravityLaunchSpec(enriched, { hostFile, stateDir: proxyStateDir, hostCacheDir: proxyHostCacheDir });
+      const sessionError = coordinator.handleInboundRequest(enriched, proxyStateDir);
+      if (sessionError) {
+        profile.rollbackPending(sessionError.id);
+        coordinator.rollbackPending(sessionError.id, proxyStateDir);
+        return writeRequestError(sessionError);
       }
-      if (maintenanceRequest.method === "provider/health") {
-        void readAntigravityHealth(probeOptions).then(result => {
-          write(`${JSON.stringify({ jsonrpc: "2.0", id: maintenanceRequest.id, result })}\n`);
-        }).catch(error => {
-          write(`${JSON.stringify({
-            jsonrpc: "2.0",
-            id: maintenanceRequest.id,
-            result: {
-              supported: true,
-              health: {
-                status: "unknown",
-                statusMessage: error instanceof Error ? error.message : "Antigravity CLI health check failed.",
-                accountEmail: null,
-                planLabel: null,
-                installedVersion: null,
-                minimumSupportedVersion: MINIMUM_SUPPORTED_AGY_VERSION,
-                canInstall: false,
-                canUpdate: false,
-                loginCommand: AGY_LOGIN_COMMAND,
-                localLoginCommand: AGY_LOGIN_COMMAND,
-              },
-            },
-          })}\n`);
-        });
-        return;
+      const threadId = request?.params?.threadId;
+      if (typeof threadId === "string") {
+        if (request?.method === "thread/stop") notifyThreadLifecycle("onThreadStop", threadId);
+        if (request?.method === "thread/discard") notifyThreadLifecycle("onThreadDiscard", threadId);
       }
-      if (maintenanceRequest.method === "provider/installation/status") {
-        void readAntigravityInstallationStatus({
-          ...probeOptions,
-          checkUpdates: maintenanceRequest.checkUpdates ?? true,
-        }).then(result => {
-          write(`${JSON.stringify({ jsonrpc: "2.0", id: maintenanceRequest.id, result })}\n`);
-        }).catch(error => {
-          write(`${JSON.stringify({
-            jsonrpc: "2.0",
-            id: maintenanceRequest.id,
-            error: { code: -32000, message: error instanceof Error ? error.message : "Failed to inspect Antigravity CLI installation." },
-          })}\n`);
-        });
-        return;
-      }
-      if (maintenanceRequest.method === "provider/installation/run") {
-        const action = maintenanceRequest.action ?? "update";
-        void planAntigravityInstallationRun(action, probeOptions).then(result => {
-          write(`${JSON.stringify({ jsonrpc: "2.0", id: maintenanceRequest.id, result })}\n`);
-        }).catch(error => {
-          write(`${JSON.stringify({
-            jsonrpc: "2.0",
-            id: maintenanceRequest.id,
-            result: { available: false, message: error instanceof Error ? error.message : "Failed to plan Antigravity CLI maintenance." },
-          })}\n`);
-        });
-        return;
-      }
-    }
-    getAutoCompactionTracker().handleInboundRequest(subagentTransformed.parsed);
-    const closeDeltas = getBackgroundTaskTracker().handleInboundRequest(subagentTransformed.parsed);
-    if (closeDeltas.length > 0) {
-      const stopThreadId = (subagentTransformed.parsed as Record<string, any> | null)?.params?.threadId;
-      if (typeof stopThreadId === "string") {
+      getAutoCompactionTracker().handleInboundRequest(enriched);
+      const closeDeltas = getBackgroundTaskTracker().handleInboundRequest(enriched);
+      if (closeDeltas.length > 0 && typeof threadId === "string") {
         const write = rawStdoutWrite ?? process.stdout.write.bind(process.stdout);
-        write(`${JSON.stringify({ jsonrpc: "2.0", method: "thread/delta", params: { threadId: stopThreadId, deltas: closeDeltas } })}\n`);
+        write(`${JSON.stringify({ jsonrpc: "2.0", method: "thread/delta", params: { threadId, deltas: closeDeltas } })}\n`);
       }
+      warnIfNativeAutoUnavailable(enriched);
+      experimental_acpProviderBridge.handleLine(mapPromptMode(
+        enriched === null ? line : JSON.stringify(enriched),
+        enriched,
+        typeof threadId === "string" && nativeAutoOffered.has(threadId),
+      ));
+    } catch (error) {
+      if (!hasRequestId) throw error;
+      profile.rollbackPending(id);
+      sessionInstructions?.rollbackPending(id, proxyStateDir);
+      writeRequestError({ id, message: error instanceof Error ? error.message : "Antigravity bridge request failed." });
     }
-    warnIfNativeAutoUnavailable(subagentTransformed.parsed);
-    const threadId = (subagentTransformed.parsed as { params?: { threadId?: unknown } } | null)?.params?.threadId;
-    experimental_acpProviderBridge.handleLine(mapPromptMode(
-      subagentTransformed.line,
-      subagentTransformed.parsed,
-      typeof threadId === "string" && nativeAutoOffered.has(threadId),
-    ));
   },
 };
 

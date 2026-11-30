@@ -1,3 +1,4 @@
+import { BoundedSet } from "./runtime-primitives.ts";
 import { threadStartParamsSchema, threadResumeParamsSchema, turnStartParamsSchema } from "@get-bb/plugin-sdk/provider-bridge";
 import { experimental_acpProviderBridge } from "@get-bb/plugin-sdk/provider-bridge/acp";
 
@@ -30,8 +31,16 @@ function record(value: unknown): Record<string, any> | undefined {
 
 export function createSubagentController(options: { replyToBridge?: (line: string) => void } = {}) {
   const threads = new Map<string, boolean>();
+  const releasedDisabledThreads = new BoundedSet<string>(512);
   function isSubagentsDisabled(threadId: string): boolean { return threads.get(threadId) === false; }
-  function clearThread(threadId: string): void { threads.delete(threadId); }
+  function clearThread(threadId: string): void {
+    threads.delete(threadId);
+    releasedDisabledThreads.delete(threadId);
+  }
+  function onThreadStop(threadId: string): void {
+    if (isSubagentsDisabled(threadId)) releasedDisabledThreads.add(threadId);
+    threads.delete(threadId);
+  }
   function rememberAndTransformRequest(line: string, parsed?: unknown): { line: string; parsed: unknown; providerSubagentsEnabled: boolean } {
     if (parsed === undefined) { try { parsed = JSON.parse(line); } catch { return { line, parsed: null, providerSubagentsEnabled: true }; } }
     const request = record(parsed);
@@ -39,7 +48,8 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
     const threadId = params?.threadId;
     if (typeof threadId !== "string") return { line, parsed, providerSubagentsEnabled: true };
     if (request?.method === "thread/stop" || request?.method === "thread/discard") {
-      clearThread(threadId);
+      if (request.method === "thread/stop") onThreadStop(threadId);
+      else clearThread(threadId);
       return { line, parsed, providerSubagentsEnabled: true };
     }
     const method = request?.method;
@@ -54,7 +64,11 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
     const validated = schema?.safeParse(params);
     const requestOptions = record(validated?.success ? validated.data.options : params?.options);
     const preservePrevious = method === "turn/start" || method === "turn/steer" || method === "thread/fork";
-    const enabled = resolveProviderSubagentsEnabled(record(requestOptions?.providerOptions), preservePrevious ? threads.get(threadId) : undefined);
+    const previous = preservePrevious ? threads.get(threadId)
+      : method === "thread/resume" && releasedDisabledThreads.has(threadId) ? false
+      : undefined;
+    const enabled = resolveProviderSubagentsEnabled(record(requestOptions?.providerOptions), previous);
+    releasedDisabledThreads.delete(threadId);
     threads.set(threadId, enabled);
     if (enabled) return { line, parsed, providerSubagentsEnabled: enabled };
     const originalOptions = record(params?.options) ?? {};
@@ -82,7 +96,13 @@ export function createSubagentController(options: { replyToBridge?: (line: strin
     options.replyToBridge(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { decision: "deny", grantedPermissions: null } }));
     return true;
   }
-  return { rememberAndTransformRequest, isSubagentsDisabled, isSubagentApprovalForDisabledThread, isBlockedSubagentApproval, interceptSubagentApproval, interceptSubagentApprovalMessage, clearThread };
+  return { rememberAndTransformRequest, isSubagentsDisabled, isSubagentApprovalForDisabledThread, isBlockedSubagentApproval, interceptSubagentApproval, interceptSubagentApprovalMessage, clearThread,
+    onThreadStop, onThreadDiscard: clearThread, onSessionEnded: onThreadStop,
+    dispose() {
+      threads.clear();
+      releasedDisabledThreads.clear();
+    },
+  };
 }
 
 const defaultController = createSubagentController({ replyToBridge: line => queueMicrotask(() => experimental_acpProviderBridge.handleLine(line)) });

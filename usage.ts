@@ -1,3 +1,4 @@
+import { sanitizeSubprocessEnv } from "./runtime-primitives.ts";
 import { experimental_execHostFile } from "@get-bb/plugin-sdk/process";
 import type { ProviderUsageResult } from "@get-bb/plugin-sdk/provider-bridge";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
@@ -227,7 +228,7 @@ export async function readAntigravityProviderUsage(options?: {
 }): Promise<ProviderUsageResult> {
   const command = options?.command ?? "agy";
   const cwd = options?.cwd ?? process.cwd();
-  const env = options?.env ?? process.env;
+  const env = sanitizeSubprocessEnv(options?.env);
   const resolveCommand = options?.resolveCommand ?? resolveAntigravityCommand;
   const execFile = options?.execFile ?? experimental_execHostFile;
 
@@ -375,8 +376,12 @@ export function registerAntigravityUsageSource(
   if (!bb.rpc || !bb.sdk) return { clearCache() {} };
 
   type CachedObservation = z.infer<typeof getResourceOutputSchema>;
-  const cache = new Map<string, CachedObservation>();
-  const cachedAuthStamp = new Map<string, string | null>();
+  interface ResourceCacheEntry {
+    observation: CachedObservation;
+    authStamp: string | null;
+    lastFreshGeneration: number;
+  }
+  const cache = new Map<string, ResourceCacheEntry>();
   const inflight = new Map<string, {
     refresh: boolean;
     generation: number;
@@ -385,7 +390,7 @@ export function registerAntigravityUsageSource(
   }>();
   let globalGeneration = 0;
   const hostGenerations = new Map<string, number>();
-  const lastFreshGeneration = new Map<string, number>();
+  let disposed = false;
 
   const generationForHost = (hostId: string): number => globalGeneration + (hostGenerations.get(hostId) ?? 0);
 
@@ -401,7 +406,6 @@ export function registerAntigravityUsageSource(
 
   const evictResource = (resourceId: string): void => {
     cache.delete(resourceId);
-    cachedAuthStamp.delete(resourceId);
   };
 
   type HostLookupResult =
@@ -430,7 +434,8 @@ export function registerAntigravityUsageSource(
     hostState: HostLookupResult,
   ): Promise<CachedObservation> => {
     const [hostId, providerId] = resourceIdTupleSchema.parse(JSON.parse(resourceId));
-    const previous = cache.get(resourceId);
+    const entry = cache.get(resourceId);
+    const previous = entry?.observation;
     const unavailable = (message: string): CachedObservation =>
       getResourceOutputSchema.parse({
         accountKey: previous?.accountKey ?? null,
@@ -462,8 +467,8 @@ export function registerAntigravityUsageSource(
     }
 
     const needsGenerationRefresh =
-      expectedGeneration > 0 && (lastFreshGeneration.get(resourceId) ?? 0) < expectedGeneration;
-    const previousAuthStamp = cachedAuthStamp.get(resourceId) ?? null;
+      expectedGeneration > 0 && (entry?.lastFreshGeneration ?? 0) < expectedGeneration;
+    const previousAuthStamp = entry?.authStamp ?? null;
     const authStampChanged = observedAuthStamp !== null && observedAuthStamp !== previousAuthStamp;
     if (
       !refresh &&
@@ -509,12 +514,12 @@ export function registerAntigravityUsageSource(
       const postFetchAuthStamp = observedAuthStamp !== null ? await readAuthStamp(hostId) : null;
       const stampMovedMidFetch =
         postFetchAuthStamp !== null && observedAuthStamp !== null && postFetchAuthStamp !== observedAuthStamp;
-      if (generationForHost(hostId) === expectedGeneration && !stampMovedMidFetch) {
-        cache.set(resourceId, result);
-        if (observedAuthStamp !== null) {
-          cachedAuthStamp.set(resourceId, observedAuthStamp);
-        }
-        if (rawUsage.status === "ok") lastFreshGeneration.set(resourceId, expectedGeneration);
+      if (!disposed && generationForHost(hostId) === expectedGeneration && !stampMovedMidFetch) {
+        cache.set(resourceId, {
+          observation: result,
+          authStamp: observedAuthStamp ?? entry?.authStamp ?? null,
+          lastFreshGeneration: rawUsage.status === "ok" ? expectedGeneration : entry?.lastFreshGeneration ?? 0,
+        });
       }
       return result;
     } catch {
@@ -526,6 +531,7 @@ export function registerAntigravityUsageSource(
     const [hostId] = resourceIdTupleSchema.parse(JSON.parse(resourceId));
     const hostState = await lookupHost(hostId);
     const currentAuthStamp = hostState.kind === "connected" ? await readAuthStamp(hostId) : null;
+    if (disposed) throw new Error("Usage source is disposed.");
     // Read generation after async host/stamp lookups so a concurrent clearCache() is never missed.
     const currentGeneration = generationForHost(hostId);
     const existing = inflight.get(resourceId);
@@ -558,7 +564,7 @@ export function registerAntigravityUsageSource(
                 const id = JSON.stringify([host.id, p.id]);
                 return {
                   id,
-                  accountKey: cache.get(id)?.accountKey ?? null,
+                  accountKey: cache.get(id)?.observation.accountKey ?? null,
                   providerId: p.id,
                   label: p.displayName,
                   scope: {
@@ -608,12 +614,19 @@ export function registerAntigravityUsageSource(
     },
   );
 
+  bb.onDispose?.(() => {
+    disposed = true;
+    cache.clear();
+    inflight.clear();
+    hostGenerations.clear();
+  });
+
   return {
     clearCache(hostId?: string) {
+      if (disposed) return;
       if (!hostId) {
         globalGeneration += 1;
         cache.clear();
-        cachedAuthStamp.clear();
         return;
       }
       hostGenerations.set(hostId, (hostGenerations.get(hostId) ?? 0) + 1);

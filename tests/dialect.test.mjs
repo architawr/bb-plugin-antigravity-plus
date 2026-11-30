@@ -487,9 +487,7 @@ test('classifyToolCall: run_command with descriptions', () => {
   assert.equal(classified1.presentation.label.completed, 'Ran command');
   assert.equal(classified1.presentation.title, 'Check git status');
   assert.equal(classified1.presentation.detail, 'git status');
-  assert.equal(classified1.presentation.subtitle, 'git status');
   assert.equal(classified1.presentation.badge, undefined);
-  assert.equal(classified1.presentation.badges, undefined);
 
   // With BypassSandbox: true
   const event2 = {
@@ -508,11 +506,8 @@ test('classifyToolCall: run_command with descriptions', () => {
     hint: 'Command runs outside the sandbox',
     tone: 'destructive',
   });
-  assert.deepEqual(classified2.presentation.badges, [
-    { label: 'Outside of sandbox', tone: 'destructive' },
-  ]);
 
-  // When toolSummary duplicates the exact command line, do not repeat it as subtitle/detail
+  // When toolSummary duplicates the exact command line, do not repeat it as detail
   const eventDup = {
     toolCallId: 'cmd_dup',
     sessionUpdate: 'tool_call',
@@ -524,7 +519,6 @@ test('classifyToolCall: run_command with descriptions', () => {
   const classifiedDup = classifyToolCall(eventDup);
   assert.equal(classifiedDup.presentation.title, 'git status');
   assert.equal(classifiedDup.presentation.detail, undefined);
-  assert.equal(classifiedDup.presentation.subtitle, undefined);
 
   // Backgrounded command
   const event4 = {
@@ -563,7 +557,7 @@ test('classifyToolCall: invoke_subagent builds delegation card', () => {
   assert.equal(classified.presentation.label.pending, 'Running subagent');
   assert.equal(classified.presentation.label.completed, 'Subagent launched');
   assert.equal(classified.presentation.title, 'Code Reviewer');
-  assert.equal(classified.presentation.subtitle, 'reviewer · gemini-1.5-pro · branch');
+  assert.equal(classified.presentation.detail, 'reviewer · gemini-1.5-pro · branch');
 
   // Fallback when Role is empty, Model/Workspace inherit
   const eventSimple = {
@@ -598,7 +592,7 @@ test('classifyToolCall: define_subagent', () => {
   assert.equal(classified.tool, 'define_subagent');
   assert.equal(classified.detail, 'Runs tests and collects failure reports');
   assert.equal(classified.presentation.title, 'Define subagent test-runner');
-  assert.equal(classified.presentation.subtitle, 'Runs tests and collects failure reports');
+  assert.equal(classified.presentation.detail, 'Runs tests and collects failure reports');
   assert.equal(classified.presentation.label.pending, 'Defining subagent');
   assert.equal(classified.presentation.label.completed, 'Defined subagent');
   assert.equal(classified.presentation.icon.glyph, 'Bot');
@@ -629,7 +623,7 @@ test('classifyToolCall: manage_subagents for list, kill, and kill_all', () => {
   assert.equal(killClassified.presentation.label.pending, 'Stopping subagents');
   assert.equal(killClassified.presentation.label.completed, 'Stopped subagents');
   assert.equal(killClassified.presentation.title, 'Stop subagents');
-  assert.equal(killClassified.presentation.subtitle, 'c1, c2');
+  assert.equal(killClassified.presentation.detail, 'c1, c2');
 
   // kill_all
   const killAllEvent = {
@@ -658,7 +652,7 @@ test('classifyToolCall: send_message', () => {
   assert.equal(classified.tool, 'send_message');
   assert.equal(classified.detail, 'subagent_42');
   assert.equal(classified.presentation.title, 'Message subagent_42');
-  assert.equal(classified.presentation.subtitle, 'Please stop execution and report findings.');
+  assert.equal(classified.presentation.detail, 'Please stop execution and report findings.');
   assert.equal(classified.presentation.label.pending, 'Messaging subagent');
   assert.equal(classified.presentation.label.completed, 'Messaged subagent');
   assert.equal(classified.presentation.icon.glyph, 'Bot');
@@ -698,7 +692,7 @@ test('classifyToolCall: schedule duration and cron', () => {
   assert.equal(timerClassified.tool, 'schedule');
   assert.equal(timerClassified.detail, '45s timer');
   assert.equal(timerClassified.presentation.title, 'Schedule (45s timer)');
-  assert.equal(timerClassified.presentation.subtitle, 'Check build status');
+  assert.equal(timerClassified.presentation.detail, 'Check build status');
   assert.equal(timerClassified.presentation.icon.glyph, 'Clock');
 
   // Cron
@@ -890,7 +884,7 @@ test('command descriptions follow each thread setting', () => {
   const settings = new Map([['thread-enabled', true], ['thread-disabled', false]]);
   for (const threadId of ['thread-enabled', 'thread-disabled', 'thread-unknown']) {
     const command = 'git status';
-    const presentation = { title: 'Check git status', detail: command, subtitle: command };
+    const presentation = { title: 'Check git status', detail: command };
     const message = {
       method: 'thread/delta',
       params: { threadId, deltas: [{ kind: 'item.open', item: { type: 'command', command }, presentation }] },
@@ -899,7 +893,7 @@ test('command descriptions follow each thread setting', () => {
     assert.equal(applyThreadCommandDescriptionMessage(message, settings), disabled);
     assert.deepEqual(presentation, disabled
       ? { title: command }
-      : { title: 'Check git status', detail: command, subtitle: command });
+      : { title: 'Check git status', detail: command });
   }
   assert.equal(applyThreadCommandDescriptionMessage({ method: 'session/update' }, settings), false);
 });
@@ -928,7 +922,7 @@ test('classifyToolCall formats Antigravity swarm tools cleanly', () => {
   });
   assert.equal(addCard.presentation.label.completed, 'Added swarm worker');
   assert.equal(addCard.presentation.title, 'worker-a');
-  assert.match(addCard.presentation.subtitle, /share/);
+  assert.match(addCard.presentation.detail, /share/);
 
   const postCard = classifyToolCall({
     toolCallId: 'swarm_3',

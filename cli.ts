@@ -1,17 +1,13 @@
-import { randomUUID } from "node:crypto";
 import {
   accessSync,
   constants,
   existsSync,
   lstatSync,
-  mkdirSync,
   readFileSync,
   readdirSync,
-  renameSync,
   rmSync,
   statSync,
   utimesSync,
-  writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, parse, resolve } from "node:path";
@@ -24,11 +20,15 @@ import {
   isSafeProxyStateId,
 } from "./acp-proxy.ts";
 import { resolveAgyProfile } from "./agy-fork.ts";
+import { atomicWriteFile, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
 
 const ARTIFACT_DIGEST_RE = /^[a-f0-9]{64}$/u;
 
 function resolveProxyHostFile(hostFile: string): string | null {
-  if (existsSync(hostFile)) return hostFile;
+  try {
+    if (lstatSync(hostFile).isFile()) return hostFile;
+    return null;
+  } catch { /* Search other artifacts when the original is gone. */ }
   const digestDir = dirname(hostFile);
   if (!ARTIFACT_DIGEST_RE.test(basename(digestDir))) {
     // Preserve non-artifact paths (such as synthetic test paths or direct source checkouts).
@@ -48,7 +48,7 @@ function resolveProxyHostFile(hostFile: string): string | null {
     if (!entry.isDirectory() || !ARTIFACT_DIGEST_RE.test(entry.name)) continue;
     const candidate = join(pluginCacheDir, entry.name, fileName);
     try {
-      const stat = statSync(candidate);
+      const stat = lstatSync(candidate);
       if (!stat.isFile()) continue;
       if (stat.mtimeMs > bestMtimeMs || (stat.mtimeMs === bestMtimeMs && (bestPath === null || candidate > bestPath))) {
         bestMtimeMs = stat.mtimeMs;
@@ -59,6 +59,14 @@ function resolveProxyHostFile(hostFile: string): string | null {
     }
   }
   return bestPath;
+}
+
+function isDirectoryOrMissing(path: string): boolean {
+  try {
+    return lstatSync(path).isDirectory();
+  } catch (error) {
+    return error instanceof Error && "code" in error && error.code === "ENOENT";
+  }
 }
 
 const PROXY_HOST_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
@@ -87,9 +95,11 @@ function pruneProxyHostCopies(cacheDir: string, keepDigest: string): void {
     if (!entry.isDirectory() || entry.name === keepDigest || !ARTIFACT_DIGEST_RE.test(entry.name)) continue;
     const dir = join(cacheDir, entry.name);
     try {
+      const directory = lstatSync(dir);
+      if (!directory.isDirectory()) continue;
       const children = readdirSync(dir);
       const newest = children.length === 0
-        ? statSync(dir).mtimeMs
+        ? directory.mtimeMs
         : Math.max(...children.map(name => lstatSync(join(dir, name)).mtimeMs));
       if (newest < cutoff) rmSync(dir, { recursive: true, force: true });
     } catch {
@@ -107,16 +117,10 @@ export function ensureStableProxyHostFile(hostFile: string, cacheDir: string): s
   if (!ARTIFACT_DIGEST_RE.test(digest)) return null;
   const target = join(cacheDir, digest, basename(hostFile));
   try {
+    if (!isDirectoryOrMissing(cacheDir) || !isDirectoryOrMissing(dirname(target))) return null;
     if (!existsSync(hostFile)) return lstatSync(target).isFile() ? keepProxyHostCopy(target) : null;
     if (!sameFileContent(hostFile, target)) {
-      mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
-      const temp = `${target}.${process.pid}.${randomUUID()}.tmp`;
-      try {
-        writeFileSync(temp, readFileSync(hostFile), { flag: "wx", mode: 0o600 });
-        renameSync(temp, target);
-      } finally {
-        rmSync(temp, { force: true });
-      }
+      atomicWriteFile(target, readFileSync(hostFile));
       pruneProxyHostCopies(cacheDir, digest);
       return target;
     }
@@ -255,7 +259,10 @@ export function resolveAntigravityLaunchSpec(request: any, proxy?: AgyAcpProxyLa
   for (const { options, envVars } of targets) {
     const spec = options?.acpLaunchSpec;
     if (!spec || typeof spec !== "object") continue;
-    const mergedEnv = { ...process.env, ...spec.env, ...envVars };
+    const mergedEnv = sanitizeSubprocessEnv({ ...process.env, ...spec.env, ...envVars });
+    const proxyDisabled = isAgyAcpProxyDisabledForRequest(request);
+    spec.env = sanitizeSubprocessEnv(spec.env ?? {});
+    if (envVars && typeof envVars === "object") delete envVars.ELECTRON_RUN_AS_NODE;
     const isAgy = spec.command === "agy";
     if (isAgy) {
       const command = resolveAntigravityCommand(spec.command, { env: process.env });
@@ -264,7 +271,7 @@ export function resolveAntigravityLaunchSpec(request: any, proxy?: AgyAcpProxyLa
       else if (!method.startsWith("provider/")) spec.command = agyInstallerPath(process.env);
     }
     applyProfileFlags(spec, mergedEnv);
-    if (isAgyAcpProxyDisabledForRequest(request)) continue;
+    if (proxyDisabled) continue;
     if (!isAgy || !proxy || method.startsWith("provider/")) continue;
     const proxyHostFile = resolveProxyLaunchFile(proxy);
     if (!proxyHostFile) continue;
