@@ -155,7 +155,7 @@ function readTaskState(path: string, maxAgeMs: number): {
 }
 
 /** Coordinates concurrent host writers on the same machine via an atomic O_EXCL lockfile. */
-function withTaskStateLock(path: string, fn: () => boolean): boolean {
+export function withTaskStateLock(path: string, fn: () => boolean): boolean {
   let entered = false;
   try {
     return withFileLock(`${path}.lock`, () => {

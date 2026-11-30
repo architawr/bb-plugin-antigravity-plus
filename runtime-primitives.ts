@@ -119,12 +119,6 @@ export class BoundedSet<T> extends Set<T> {
     this.maxSize = maxSize;
   }
 
-  touch(value: T): boolean {
-    if (!super.delete(value)) return false;
-    super.add(value);
-    return true;
-  }
-
   override add(value: T): this {
     super.delete(value);
     super.add(value);

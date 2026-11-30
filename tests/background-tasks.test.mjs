@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync, readFileSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { createBackgroundTaskTracker, normalizeFileUri, deriveTranscriptPathFromLogFile, extractToolOutputText } from '../background-tasks.ts';
+import { createBackgroundTaskTracker, normalizeFileUri, deriveTranscriptPathFromLogFile, extractToolOutputText, withTaskStateLock } from '../background-tasks.ts';
 
 const command = (id = 'conv/task-1', extra = {}) => ({ toolCallId: `call:${id}`, title: 'run_command', status: 'completed', content: [{ type: 'text', text: `Tool is running as a background task with task id: ${id}\nTask Description: build\n` }], ...extra });
 const agent = (id = 'agent-1') => ({ toolCallId: `call:${id}`, title: 'invoke_subagent', status: 'completed', rawInput: { Role: 'Research' }, rawOutput: { conversationId: id } });
@@ -942,4 +942,17 @@ test('file reads and searches cannot settle tasks by quoting a completion announ
   }
   const close = tr.inspectTextForCompletions('t', announcement);
   assert.equal(close[0]?.item.familyId, 'active-task');
+});
+
+test('withTaskStateLock returns false on lock contention but propagates callback errors', t => {
+  const path = statePath(t);
+  writeFileSync(`${path}.lock`, 'held');
+  assert.equal(withTaskStateLock(path, () => true), false, 'contended lock returns false');
+  rmSync(`${path}.lock`);
+
+  assert.throws(
+    () => withTaskStateLock(path, () => { throw new Error('callback failure'); }),
+    /callback failure/,
+  );
+  assert.equal(existsSync(`${path}.lock`), false, 'lockfile must still be released when callback throws');
 });

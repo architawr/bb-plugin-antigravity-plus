@@ -13,6 +13,7 @@ import {
   AgyAcpProxy,
   advertiseFork,
   createInstructionStore,
+  createProxyLineHandlers,
   createSessionInstructionsCoordinator,
   describeOutdatedAgy,
   extractSystemInstructions,
@@ -1580,4 +1581,71 @@ test('AgyAcpProxy unblocks and drains queued client lines even when an internal 
   );
   assert.equal(toAgent.some(m => m.id === 3), true, 'finally block must decrement blocked and drain queued client lines');
   assert.equal(toClient.some(m => m.id === internalResume.id), false, 'internal id must never leak to client');
+});
+
+test('AgyAcpProxy drain reports -32000 for a failing queued request and keeps draining later lines', () => {
+  const toAgent = [];
+  const toClient = [];
+  const proxy = new AgyAcpProxy({
+    store: new Map(),
+    toAgent: raw => {
+      const msg = JSON.parse(raw);
+      if (msg.id === 3) throw new Error('queued prompt write failed');
+      toAgent.push(msg);
+    },
+    toClient: raw => toClient.push(JSON.parse(raw)),
+    fork: () => 'forked-2',
+  });
+
+  proxy.fromClient(line({ id: 1, method: 'initialize', params: {} }));
+  proxy.fromAgent(line({ id: 1, result: { agentCapabilities: {} } }));
+  proxy.fromClient(line({ id: 2, method: 'session/fork', params: { sessionId: 'src-2', cwd: '/w' } }));
+  const internalResume = toAgent.at(-1);
+
+  proxy.fromClient(line({ id: 3, method: 'session/prompt', params: { sessionId: 'forked-2', prompt: [{ type: 'text', text: 'boom' }] } }));
+  proxy.fromClient(line({ id: 4, method: 'session/prompt', params: { sessionId: 'forked-2', prompt: [{ type: 'text', text: 'still drained' }] } }));
+  proxy.fromAgent(line({ id: internalResume.id, result: { sessionId: 'forked-2' } }));
+
+  assert.equal(toClient.find(m => m.id === 3)?.error?.code, -32000, 'failing queued request must get a JSON-RPC error');
+  assert.equal(toAgent.some(m => m.id === 4), true, 'subsequent queued line must still drain after an earlier throw');
+});
+
+test('createProxyLineHandlers fails closed on guarded client throws, fails open on cancel, and drops throwing internal agent replies', () => {
+  const toAgentRaw = [];
+  const toClient = [];
+  const throwingProxy = {
+    fromClient() { throw new Error('client boom'); },
+    fromAgent() { throw new Error('agent boom'); },
+  };
+  const handlers = createProxyLineHandlers({
+    proxy: throwingProxy,
+    requireRestore: false,
+    toAgentRaw: raw => toAgentRaw.push(JSON.parse(raw)),
+    toClient: raw => toClient.push(JSON.parse(raw)),
+  });
+
+  handlers.onClientLine(line({ id: 10, method: 'session/new', params: { cwd: '/w' } }));
+  assert.equal(toAgentRaw.length, 0, 'guarded session/new must not fail open to agent');
+  assert.equal(toClient.find(m => m.id === 10)?.error?.code, -32000);
+
+  handlers.onClientLine(line({ method: 'session/cancel', params: { sessionId: 's' } }));
+  assert.equal(toAgentRaw.at(-1)?.method, 'session/cancel', 'session/cancel should fail open when restore is not required');
+
+  handlers.onAgentLine(line({ id: 'bb-agy-acp-proxy:1', result: {} }));
+  assert.equal(toClient.some(m => m.id === 'bb-agy-acp-proxy:1'), false, 'throwing internal response must be dropped');
+
+  handlers.onAgentLine(line({ id: 99, result: { ok: true } }));
+  assert.equal(toClient.find(m => m.id === 99)?.result?.ok, true, 'non-internal throwing agent line still forwards');
+
+  const restoreToAgent = [];
+  const restoreToClient = [];
+  const restoreHandlers = createProxyLineHandlers({
+    proxy: throwingProxy,
+    requireRestore: true,
+    toAgentRaw: raw => restoreToAgent.push(JSON.parse(raw)),
+    toClient: raw => restoreToClient.push(JSON.parse(raw)),
+  });
+  restoreHandlers.onClientLine(line({ id: 11, method: 'custom/other', params: {} }));
+  assert.equal(restoreToAgent.length, 0, 'requireRestore fails closed even for non-guarded methods');
+  assert.equal(restoreToClient.find(m => m.id === 11)?.error?.code, -32000);
 });

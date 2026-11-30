@@ -303,6 +303,86 @@ origWrite('OK\\n');
   assert.match(result.stdout, /OK/);
 });
 
+test('thread/resume clears stale nativeAutoOffered before mapping permissionMode auto', posix, t => {
+  const { root, env, stateDir } = setupFakeAgy(t, recorder);
+  const script = `
+import assert from 'node:assert/strict';
+import { experimental_providerBridge as bridge } from './host.ts';
+import { experimental_acpProviderBridge as sdkBridge } from '@get-bb/plugin-sdk/provider-bridge/acp';
+
+const cwd = process.argv[1];
+const dataDir = process.argv[2];
+const forwarded = [];
+const origWrite = process.stdout.write.bind(process.stdout);
+process.stdout.write = () => true;
+
+bridge.start({ dataDir });
+const origForward = sdkBridge.handleLine;
+sdkBridge.handleLine = line => forwarded.push(JSON.parse(line));
+
+// 1. Open thr-auto and emit its start reply + native auto capability delta.
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 1, method: 'thread/start',
+  params: {
+    threadId: 'thr-auto', cwd, instructionMode: 'append',
+    options: {
+      permissionMode: 'auto', permissionScope: 'workspace', approvalReviewer: 'user', permissionEscalation: 'ask',
+      providerOptions: { acpLaunchSpec: { displayName: 'Fake', command: 'agy', args: ['acp'] } },
+    },
+  },
+}));
+assert.equal(forwarded.at(-1).params.options.sessionOptions.mode, 'accept-edits', 'initial start falls back before auto is offered');
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { providerThreadId: 'sess-auto' } }) + '\\n');
+process.stdout.write(JSON.stringify({
+  jsonrpc: '2.0', method: 'thread/delta',
+  params: {
+    threadId: 'thr-auto',
+    deltas: [{
+      kind: 'extension.state', extensionKind: 'bb/session-options',
+      payload: { options: [{ id: 'mode', type: 'select', values: [{ id: 'accept-edits' }, { id: 'auto' }] }] },
+    }],
+  },
+}) + '\\n');
+
+// 2. turn/start on the active worker uses native auto once offered.
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 2, method: 'turn/start',
+  params: {
+    threadId: 'thr-auto', providerThreadId: 'sess-auto', clientRequestId: 'creq_auto_1',
+    input: [{ type: 'text', text: 'hello' }],
+    options: {
+      permissionMode: 'auto', permissionScope: 'workspace', approvalReviewer: 'user', permissionEscalation: 'ask',
+      providerOptions: {},
+    },
+  },
+}));
+assert.equal(forwarded.at(-1).params.options.sessionOptions.mode, 'auto', 'turn/start uses native auto while offered');
+
+// 3. thread/resume without a prior thread/stop clears stale nativeAutoOffered before mapping mode.
+bridge.handleLine(JSON.stringify({
+  jsonrpc: '2.0', id: 3, method: 'thread/resume',
+  params: {
+    threadId: 'thr-auto', providerThreadId: 'sess-auto', cwd, instructionMode: 'append',
+    options: {
+      permissionMode: 'auto', permissionScope: 'workspace', approvalReviewer: 'user', permissionEscalation: 'ask',
+      providerOptions: { acpLaunchSpec: { displayName: 'Fake', command: 'agy', args: ['acp'] } },
+    },
+  },
+}));
+assert.equal(forwarded.at(-1).params.options.sessionOptions.mode, 'accept-edits', 'thread/resume must not reuse stale nativeAutoOffered');
+sdkBridge.handleLine = origForward;
+origWrite('OK\\n');
+`;
+  const result = spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', script, root, stateDir], {
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
+    env,
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.match(result.stdout, /OK/);
+});
+
 test('maintenance RPCs use the configured agy without ELECTRON_RUN_AS_NODE and only plan updates', posix, async t => {
   const { root, env } = setupFakeAgy(t, recorder);
   const logPath = join(root, 'probes.jsonl');

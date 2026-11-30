@@ -697,18 +697,14 @@ export const experimental_providerBridge = {
         coordinator.rollbackPending(sessionError.id, proxyStateDir);
         return writeRequestError(sessionError);
       }
+      policySnapshot = threadId !== undefined ? snapshotThreadPolicy(threadId) : null;
+      preparedSubagent.commit();
+      rememberApprovalSetting(enriched);
       const outboundLine = mapPromptMode(
         enriched === null ? line : JSON.stringify(enriched),
         enriched,
         threadId !== undefined && nativeAutoOffered.has(threadId),
       );
-      policySnapshot = threadId !== undefined ? snapshotThreadPolicy(threadId) : null;
-      preparedSubagent.commit();
-      rememberApprovalSetting(enriched);
-      if (threadId !== undefined) {
-        if (request?.method === "thread/stop") notifyThreadLifecycle("onThreadStop", threadId);
-        if (request?.method === "thread/discard") notifyThreadLifecycle("onThreadDiscard", threadId);
-      }
       getAutoCompactionTracker().handleInboundRequest(enriched);
       const closeDeltas = getBackgroundTaskTracker().handleInboundRequest(enriched);
       if (closeDeltas.length > 0 && threadId !== undefined) {
@@ -717,6 +713,10 @@ export const experimental_providerBridge = {
       }
       warnIfNativeAutoUnavailable(enriched);
       experimental_acpProviderBridge.handleLine(outboundLine);
+      if (threadId !== undefined) {
+        if (request?.method === "thread/stop") notifyThreadLifecycle("onThreadStop", threadId);
+        if (request?.method === "thread/discard") notifyThreadLifecycle("onThreadDiscard", threadId);
+      }
     } catch (error) {
       if (policySnapshot) restoreThreadPolicy(policySnapshot);
       if (!hasRequestId) throw error;

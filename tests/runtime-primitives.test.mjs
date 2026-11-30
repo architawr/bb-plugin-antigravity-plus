@@ -79,12 +79,10 @@ test('bounded collections keep reads non-mutating, promote on touch/write, and r
     assert.ok(visited.length <= 2, 'for..of with has() must not loop');
   }
   assert.deepEqual(visited, ['one', 'two']);
-  assert.equal(set.touch('one'), true);
-  assert.equal(set.touch('missing'), false);
   set.add('three');
-  assert.deepEqual([...set], ['one', 'three']);
-  set.add('one').add('four');
-  assert.deepEqual([...set], ['one', 'four']);
+  assert.deepEqual([...set], ['two', 'three']);
+  set.add('two').add('four');
+  assert.deepEqual([...set], ['two', 'four']);
 
   for (const invalid of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
     assert.throws(() => new BoundedMap(invalid), RangeError);

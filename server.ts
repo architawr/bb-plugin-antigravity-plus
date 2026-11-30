@@ -62,7 +62,10 @@ export default async function antigravity(bb: BbPluginApi) {
       signal: AbortSignal,
     ): Promise<CachedThreadTarget | null> {
       const cached = threadIdentityCache.get(threadId);
-      if (cached) return cached;
+      if (cached) {
+        threadIdentityCache.touch(threadId);
+        return cached;
+      }
 
       const revision = threadEventsRevision;
       let detail: any;
