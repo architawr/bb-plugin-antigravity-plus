@@ -3,7 +3,7 @@ BB's built-in ACP setup gives you basic Antigravity chat without quota meters, t
 ## What you get
 
 - **Quota tracking.** Shows 5-hour quotas above 7-day quotas for each model group in BB's Usage dashboard.
-- **Quota retries.** When a quota runs out mid-turn, the turn fails as a rate limit with Antigravity's reset time, so BB's Provider Retry continues the thread after the reset.
+- **Quota retries.** A turn that runs out of quota fails as a rate limit; BB's Provider Retry continues it after the reported reset if that is within its `maximumWait`.
 - **Reload-safe instructions and account switching.** Refreshes current BB instructions and skills through Antigravity's native system prompt channel on resume and fork. Run `bb antigravity-plus reload-auth` after switching `agy` Google accounts to reload active workers on their next turn without losing history.
 - **Native workflow controls.** Use BB's **Auto** permission mode (`agy 1.5.4+`), `/plan` composer action, native `ask_question` cards (`agy 1.5.18+`), prompt-free BB `bb-bridge` tools, per-model reasoning levels, tip forking, and manual plus automatic `/compact` cards (`agy 1.5.14+`).
 - **Live `/swarm` board.** Opens a **Swarm** side-panel tab and composer status pill to inspect the plan, worker roster, and posts on local and remote hosts.

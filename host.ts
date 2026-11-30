@@ -238,6 +238,8 @@ export function rememberApprovalSetting(request: any) {
       openAssistantStreams.delete(threadId);
       nativeAutoOffered.delete(threadId);
       nativeAutoWarned.delete(threadId);
+      // A stopped thread can resume and still needs its blocked quota snapshot cleared later.
+      if (request.method === "thread/discard") quotaLimits?.forgetThread(threadId);
     }
     return;
   }

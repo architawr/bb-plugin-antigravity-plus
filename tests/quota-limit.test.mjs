@@ -71,6 +71,41 @@ test('quota text followed by more work, interrupted turns and other threads stay
   assert.equal(tracker.processDeltas('b', interrupted), interrupted);
 });
 
+test('a tool call that arrives already closed after the notice leaves the turn alone', () => {
+  const tracker = createQuotaLimitTracker({ now: () => 0 });
+  const closedTool = {
+    kind: 'item.close', key: { providerItemId: 'call-1' }, status: 'completed',
+    item: { type: 'commandExecution' },
+  };
+  const followed = [{ kind: 'turn.open' }, text(NOTICE), close, closedTool, boundary];
+  assert.equal(tracker.processDeltas('t', followed), followed);
+  const plan = { kind: 'item.close', key: { channel: 'plan-steps' }, status: 'completed', item: { type: 'planSteps', steps: [] } };
+  const planned = [{ kind: 'turn.open' }, text(NOTICE), close, plan, boundary];
+  assert.equal(tracker.processDeltas('t', planned), planned);
+});
+
+test('the tracker holds no state for idle threads, ended sessions or discarded threads', () => {
+  const tracker = createQuotaLimitTracker({ now: () => 0 });
+  for (let index = 0; index < 50; index += 1) {
+    tracker.processDeltas(`done-${index}`, [{ kind: 'turn.open' }, text('done'), close, boundary]);
+  }
+  assert.equal(tracker.trackedThreadCount(), 0);
+
+  tracker.processDeltas('ended', [{ kind: 'turn.open' }, text('partial')]);
+  assert.equal(tracker.trackedThreadCount(), 1);
+  tracker.processDeltas('ended', [{ kind: 'session.ended' }]);
+  assert.equal(tracker.trackedThreadCount(), 0);
+
+  // A blocked thread is remembered until its next normal turn, or until it is discarded.
+  tracker.processDeltas('blocked', [{ kind: 'turn.open' }, text(NOTICE), close, boundary]);
+  assert.equal(tracker.trackedThreadCount(), 1);
+  tracker.processDeltas('blocked', [{ kind: 'turn.open' }, text('done'), close, boundary]);
+  assert.equal(tracker.trackedThreadCount(), 0);
+  tracker.processDeltas('discarded', [{ kind: 'turn.open' }, text(NOTICE), close, boundary]);
+  tracker.forgetThread('discarded');
+  assert.equal(tracker.trackedThreadCount(), 0);
+});
+
 test('the host bridge fails agy quota turns and leaves quota prose alone', { skip: process.platform === 'win32' }, async t => {
   const { root, env } = setupFakeAgy(t, agentFixture);
   await withHost(env, async ({ call, messages, waitFor }) => {

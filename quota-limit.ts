@@ -11,12 +11,17 @@
  *   2. `provider.error` with `errorInfo.category: "rate-limit"` (HTTP 429), the structured
  *      failure Provider Retry reacts to;
  *   3. the original boundary with `status: "failed"`, which puts the thread in `error`.
- * Provider Retry then queues "Please continue." shortly after the window opens.
+ * Provider Retry then queues "Please continue." shortly after the window opens, unless the
+ * reset is farther away than its `maximumWait` setting (6 hours by default).
  *
  * Gotchas:
  * - Only the turn's LAST assistant message counts, and only when it starts with agy's ⚠
  *   marker and names a quota. An agent that writes about quotas in prose, or keeps working
- *   after the notice, leaves the turn untouched.
+ *   after the notice (any other item opening or closing, including a tool call that arrives
+ *   already closed), leaves the turn untouched.
+ * - Per-turn state exists only while an assistant message is the latest thing in the turn;
+ *   the boundary and session end drop it, so idle threads hold no memory. Only a thread whose
+ *   last turn was blocked stays remembered, until its next normal turn or `forgetThread`.
  * - A notice without a parsable "Resets in" still fails the turn as a rate limit, with an
  *   unknown reset; Provider Retry then records "not-resettable" instead of guessing.
  * - After a blocked snapshot, the next turn that completes normally publishes an allowed
@@ -97,11 +102,6 @@ export function createQuotaLimitTracker(options: { now?: () => number } = {}) {
     return state;
   }
 
-  function clear(state: ThreadState): void {
-    state.lastMessage = "";
-    state.streamOpen = false;
-  }
-
   /** Returns rewritten deltas, or the same array when nothing changed. */
   function processDeltas<T extends Delta>(threadId: string, deltas: readonly T[]): readonly (T | Delta)[] {
     let rewritten: (T | Delta)[] | undefined;
@@ -118,34 +118,38 @@ export function createQuotaLimitTracker(options: { now?: () => number } = {}) {
   }
 
   function processDelta(threadId: string, delta: Delta): Delta[] | undefined {
-    const state = stateFor(threadId);
     switch (delta?.kind) {
       case "item.textDelta":
         if (delta.channel === "agentMessage" && typeof delta.text === "string") {
+          const state = stateFor(threadId);
           if (!state.streamOpen) state.lastMessage = "";
           state.streamOpen = true;
           if (state.lastMessage.length <= MAX_NOTICE_LENGTH) state.lastMessage += delta.text;
         } else {
-          clear(state);
+          threads.delete(threadId);
         }
         return undefined;
       case "item.textClose":
         if (delta.channel === "agentMessage") {
-          if (typeof delta.text === "string" && !state.streamOpen) state.lastMessage = delta.text;
-          state.streamOpen = false;
+          const state = threads.get(threadId);
+          if (typeof delta.text === "string" && !state?.streamOpen) {
+            stateFor(threadId).lastMessage = delta.text;
+          }
+          if (state) state.streamOpen = false;
         }
         return undefined;
       case "item.open":
+      case "item.close":
       case "turn.open":
       case "input.accepted":
       case "input.provider":
       case "session.reset":
       case "session.ended":
-        clear(state);
+        threads.delete(threadId);
         return undefined;
       case "turn.boundary": {
-        const lastMessage = state.lastMessage;
-        clear(state);
+        const lastMessage = threads.get(threadId)?.lastMessage ?? "";
+        threads.delete(threadId);
         if (delta.status !== "completed") return undefined;
         const notice = parseQuotaNotice(lastMessage, now());
         if (notice === null) {
@@ -172,6 +176,15 @@ export function createQuotaLimitTracker(options: { now?: () => number } = {}) {
 
   return {
     processDeltas,
+    /** Drops everything remembered for a discarded thread. */
+    forgetThread(threadId: string) {
+      threads.delete(threadId);
+      blockedThreads.delete(threadId);
+    },
+    /** Number of threads holding any state; for diagnostics and tests. */
+    trackedThreadCount() {
+      return new Set([...threads.keys(), ...blockedThreads]).size;
+    },
     dispose() {
       threads.clear();
       blockedThreads.clear();
