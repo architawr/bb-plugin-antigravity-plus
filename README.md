@@ -88,6 +88,7 @@ Requires BB `0.50+`, Node.js `22+`, and Antigravity CLI `1.5.0+` (`1.5.4+` for A
 - **Instructions that survive reloads and stay current.** Moves BB's `<system_instructions>` block into Antigravity's native system prompt channel (`_meta.antigravity.systemPrompt.append`) and refreshes current BB instructions and skills on every `thread/resume` and `thread/fork` (including older pre-proxy threads).
 - **Built-in 5-hour and 7-day quota tracking.** Reports `Gemini` and `Claude/GPT` usage windows and reset times directly in BB's Usage dashboard through `provider/usage` and `provider-usage.v1`.
 - **Switch Google accounts without losing thread history.** After running `/logout` in `agy` and `agy acp --login` with another Google account in the same profile, run `bb antigravity-plus reload-auth` (optionally `--host <id-or-name>`, inspect with `bb antigravity-plus status`). It invalidates the usage cache with generation-safe refresh and advances a unique non-secret `BB_ANTIGRAVITY_AUTH_EPOCH` marker so already-loaded `agy acp` workers automatically rebuild and restore existing conversations on their next turn without interrupting in-flight turns or steers, refusing to fall back to an empty session if restore fails.
+- **Automatic retry when a quota runs out.** When `agy` ends a turn with its "⚠ … quota reached … Resets in 2h53m16s" notice, the thread fails as a rate limit with that reset time instead of finishing quietly, so BB's Provider Retry queues "Please continue." shortly after the window opens (when the reset is within its `maximumWait`, 6 hours by default).
 
 ### Live `/swarm` board inside BB
 
@@ -187,6 +188,7 @@ See [docs/FEATURES.md](docs/FEATURES.md) for the complete capability table.
 | :--- | :--- |
 | `agy` is missing or older than `1.5.0` | Click **Install** or **Update** in BB's provider panel, or run `agy update` on the host. |
 | Sign-in missing or expired | Run `agy acp --login` on the agent host, then retry. |
+| A quota notice did not schedule a retry | Run `bb provider-retry explain <thread-id>`. Provider Retry skips resets beyond its `maximumWait` setting (6 hours by default) and notices without a reset time. |
 | Need to isolate proxy behavior | Set `BB_AGY_ACP_PROXY=0` to connect directly to `agy acp` and compare. |
 
 <details>

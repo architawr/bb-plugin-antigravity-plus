@@ -9,6 +9,19 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (m.method === 'session/prompt') {
     promptId = m.id;
     const promptText = Array.isArray(m.params?.prompt) ? m.params.prompt.map(p => p.text || '').join('\n') : '';
+    if (promptText.includes('quota-limit-test') || promptText.includes('quota-prose-test')) {
+      const notice = promptText.includes('quota-prose-test')
+        ? 'Quota for Gemini is at 98%, it resets in 2h. Continuing.'
+        : '\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h53m16s.\n';
+      for (const text of [notice.slice(0, 12), notice.slice(12)]) {
+        send({
+          jsonrpc: '2.0', method: 'session/update',
+          params: { sessionId: 'fake-session', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } },
+        });
+      }
+      reply(promptId, { stopReason: 'end_turn' });
+      return;
+    }
     if (promptText.includes('phantom-stdout-test')) {
       send({
         jsonrpc: '2.0',
