@@ -11,6 +11,13 @@ import { resolveAntigravityCommand, resolveAntigravityProfileArgs } from "./cli.
 
 const USAGE_TIMEOUT_MS = 15_000;
 const ACP_QUOTA_TIMEOUT_MS = 30_000;
+// bb aborts a `provider/usage` host request after 30 s and keeps the previous numbers, so the
+// whole collection (print mode plus the agy acp fallback) has to finish well inside that.
+const USAGE_TOTAL_BUDGET_MS = 25_000;
+// Below this, starting agy acp cannot finish, so the fallback is skipped.
+const ACP_QUOTA_MIN_BUDGET_MS = 3_000;
+// How long a print-mode eligibility rejection sends usage straight to agy acp.
+const PRINT_MODE_INELIGIBLE_TTL_MS = 30 * 60_000;
 const ACP_QUOTA_KILL_GRACE_MS = 2_000;
 const ACP_QUOTA_LOG_POLL_MS = 200;
 const LANGUAGE_SERVER_QUOTA_PATH = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary";
@@ -401,6 +408,17 @@ export async function readAntigravityUsageViaAcp(options: AcpQuotaReaderOptions)
   }
 }
 
+/** Hosts (agy binary + profile) whose print mode last failed the eligibility check, with the time it did. */
+const printModeIneligibleAt = new Map<string, number>();
+
+/** Forgets remembered print-mode eligibility rejections (tests, account switches). */
+export function resetAntigravityUsageProbeState(): void {
+  printModeIneligibleAt.clear();
+}
+
+const isOkUsage = (result: ProviderUsageResult | null): result is ProviderUsageResult =>
+  (result?.usage as { status?: string } | undefined)?.status === "ok";
+
 export async function readAntigravityProviderUsage(options?: {
   command?: string;
   cwd?: string;
@@ -408,7 +426,13 @@ export async function readAntigravityProviderUsage(options?: {
   execFile?: (...args: Parameters<typeof experimental_execHostFile>) => Promise<Awaited<ReturnType<typeof experimental_execHostFile>>>;
   resolveCommand?: (command: string, opts?: { cwd?: string; env?: NodeJS.ProcessEnv }) => string | null;
   readViaAcp?: (options: AcpQuotaReaderOptions) => Promise<ProviderUsageResult | null>;
+  /** Total time for print mode plus the agy acp fallback (default 25 s, inside bb's 30 s limit). */
+  budgetMs?: number;
+  now?: () => number;
 }): Promise<ProviderUsageResult> {
+  const now = options?.now ?? Date.now;
+  const deadline = now() + (options?.budgetMs ?? USAGE_TOTAL_BUDGET_MS);
+  const remaining = () => Math.max(0, deadline - now());
   const command = options?.command ?? "agy";
   const cwd = options?.cwd ?? process.cwd();
   const env = sanitizeSubprocessEnv(options?.env);
@@ -432,14 +456,38 @@ export async function readAntigravityProviderUsage(options?: {
     return { supported: true, usage: { status: "not_installed" } };
   }
 
-  const { result, diagnostics, retryable } = await readUsageViaPrintMode(resolvedCommand, cwd, env, options?.execFile);
+  const readViaAcp = options?.readViaAcp ?? readAntigravityUsageViaAcp;
+  const tryAcp = async (): Promise<ProviderUsageResult | null> => {
+    const budget = remaining();
+    if (budget < ACP_QUOTA_MIN_BUDGET_MS) return null;
+    return readViaAcp({ command: resolvedCommand, cwd, env, timeoutMs: budget }).catch(() => null);
+  };
+
+  // A host whose print mode was just rejected for its region keeps being rejected, so skip the
+  // ~3 s rejection and go straight to agy acp. Print mode still runs when agy acp fails, which
+  // reports sign-in problems and notices when the rejection is gone.
+  const probeKey = JSON.stringify([resolvedCommand, resolveAntigravityProfileArgs(env)]);
+  const ineligibleAt = printModeIneligibleAt.get(probeKey);
+  const skipPrintMode = ineligibleAt !== undefined && now() - ineligibleAt < PRINT_MODE_INELIGIBLE_TTL_MS;
+  if (!skipPrintMode) printModeIneligibleAt.delete(probeKey);
+  if (skipPrintMode) {
+    const early = await tryAcp();
+    if (isOkUsage(early)) return early;
+  }
+
+  const { result, diagnostics, retryable } = await readUsageViaPrintMode(
+    resolvedCommand, cwd, env, options?.execFile, Math.min(USAGE_TIMEOUT_MS, Math.max(1, remaining())),
+  );
+  const ineligible = retryable && isIneligibleFailure(diagnostics);
+  if (ineligible) printModeIneligibleAt.set(probeKey, now());
+  else printModeIneligibleAt.delete(probeKey);
   if (!retryable) return result;
+  if (skipPrintMode) return ineligible ? ineligibleResult() : result;
 
   // Print mode can fail (for example on its eligibility check) while ACP sessions keep working.
-  const readViaAcp = options?.readViaAcp ?? readAntigravityUsageViaAcp;
-  const fallback = await readViaAcp({ command: resolvedCommand, cwd, env }).catch(() => null);
-  if ((fallback?.usage as { status?: string } | undefined)?.status === "ok") return fallback as ProviderUsageResult;
-  if (isIneligibleFailure(diagnostics)) return ineligibleResult();
+  const fallback = await tryAcp();
+  if (isOkUsage(fallback)) return fallback;
+  if (ineligible) return ineligibleResult();
   return result;
 }
 
@@ -448,6 +496,7 @@ async function readUsageViaPrintMode(
   cwd: string,
   env: NodeJS.ProcessEnv,
   execFileOverride?: (...args: Parameters<typeof experimental_execHostFile>) => Promise<Awaited<ReturnType<typeof experimental_execHostFile>>>,
+  timeoutMs = USAGE_TIMEOUT_MS,
 ): Promise<{ result: ProviderUsageResult; diagnostics: string; retryable: boolean }> {
   const execFile = execFileOverride ?? experimental_execHostFile;
   const final = (result: ProviderUsageResult, diagnostics = "") => ({ result, diagnostics, retryable: false });
@@ -473,7 +522,7 @@ async function readUsageViaPrintMode(
       {
         cwd,
         env,
-        timeout: USAGE_TIMEOUT_MS,
+        timeout: timeoutMs,
         maxBuffer: 1024 * 1024,
       },
     );

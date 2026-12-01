@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   formatBucketWindowLabel,
@@ -7,6 +7,7 @@ import {
   readAntigravityProviderUsage,
   readAntigravityUsageViaAcp,
   registerAntigravityUsageSource,
+  resetAntigravityUsageProbeState,
 } from '../usage.ts';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -548,6 +549,102 @@ test('does not try agy acp for auth, API-key, or successful print-mode results',
     const result = await readAntigravityProviderUsage({ resolveCommand: () => '/usr/bin/agy', execFile, readViaAcp });
     assert.equal(result.usage.status, status);
   }
+});
+
+beforeEach(() => resetAntigravityUsageProbeState());
+
+function fakeClock(start = 1_000_000) {
+  let t = start;
+  return { now: () => t, advance: ms => { t += ms; } };
+}
+
+test('gives the agy acp fallback only what is left of the usage budget', async () => {
+  const clock = fakeClock();
+  let printTimeout;
+  let acpTimeout;
+  const result = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    now: clock.now,
+    execFile: async (_cmd, _args, opts) => {
+      printTimeout = opts.timeout;
+      clock.advance(4_000);
+      throw ineligiblePrintModeError();
+    },
+    readViaAcp: async ({ timeoutMs }) => {
+      acpTimeout = timeoutMs;
+      return normalizeLanguageServerQuota(SAMPLE_LANGUAGE_SERVER_QUOTA);
+    },
+  });
+  assert.equal(result.usage.status, 'ok');
+  assert.equal(printTimeout, 15_000);
+  assert.equal(acpTimeout, 21_000);
+});
+
+test('skips the agy acp fallback when print mode used up the budget', async () => {
+  const clock = fakeClock();
+  const result = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    now: clock.now,
+    budgetMs: 16_000,
+    execFile: async () => { clock.advance(14_000); throw ineligiblePrintModeError(); },
+    readViaAcp: async () => { throw new Error('should not be called'); },
+  });
+  assert.equal(result.usage.status, 'error');
+  assert.match(result.usage.message, /not eligible in this machine's region/);
+});
+
+test('goes straight to agy acp after print mode was rejected for the region', async () => {
+  const clock = fakeClock();
+  let printCalls = 0;
+  const execFile = async () => { printCalls += 1; throw ineligiblePrintModeError(); };
+  const acpOk = async ({ timeoutMs }) => {
+    assert.equal(timeoutMs, 25_000);
+    return normalizeLanguageServerQuota(SAMPLE_LANGUAGE_SERVER_QUOTA);
+  };
+  const first = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy', now: clock.now, execFile,
+    readViaAcp: async () => normalizeLanguageServerQuota(SAMPLE_LANGUAGE_SERVER_QUOTA),
+  });
+  assert.equal(first.usage.status, 'ok');
+  assert.equal(printCalls, 1);
+
+  clock.advance(60_000);
+  const second = await readAntigravityProviderUsage({ resolveCommand: () => '/usr/bin/agy', now: clock.now, execFile, readViaAcp: acpOk });
+  assert.equal(second.usage.status, 'ok');
+  assert.equal(printCalls, 1);
+
+  clock.advance(31 * 60_000);
+  await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy', now: clock.now, execFile,
+    readViaAcp: async () => normalizeLanguageServerQuota(SAMPLE_LANGUAGE_SERVER_QUOTA),
+  });
+  assert.equal(printCalls, 2, 'the remembered rejection expires');
+});
+
+test('falls back to print mode when agy acp fails after a remembered rejection', async () => {
+  await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    execFile: async () => { throw ineligiblePrintModeError(); },
+    readViaAcp: async () => null,
+  });
+  let acpCalls = 0;
+  const readViaAcp = async () => { acpCalls += 1; return null; };
+  const signedOut = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    execFile: async () => { throw Object.assign(new Error('You are currently not signed in.'), { stdout: '', stderr: '' }); },
+    readViaAcp,
+  });
+  assert.equal(signedOut.usage.status, 'unauthenticated');
+  assert.equal(acpCalls, 1);
+
+  // The rejection is forgotten once print mode stops reporting it.
+  const ok = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    execFile: async () => ({ stdout: SAMPLE_USAGE_JSON, stderr: '' }),
+    readViaAcp,
+  });
+  assert.equal(ok.usage.status, 'ok');
+  assert.equal(acpCalls, 1);
 });
 
 const FAKE_AGY_ACP = `
