@@ -18,6 +18,9 @@ const USAGE_TOTAL_BUDGET_MS = 25_000;
 const ACP_QUOTA_MIN_BUDGET_MS = 3_000;
 // How long a print-mode eligibility rejection sends usage straight to agy acp.
 const PRINT_MODE_INELIGIBLE_TTL_MS = 30 * 60_000;
+// bb can ask again right after a slow collection (another pane, a retry); a fresh result is reused
+// for this long instead of starting another agy process on an already busy host.
+const USAGE_RESULT_REUSE_MS = 20_000;
 const ACP_QUOTA_KILL_GRACE_MS = 2_000;
 const ACP_QUOTA_LOG_POLL_MS = 200;
 const LANGUAGE_SERVER_QUOTA_PATH = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary";
@@ -411,9 +414,15 @@ export async function readAntigravityUsageViaAcp(options: AcpQuotaReaderOptions)
 /** Hosts (agy binary + profile) whose print mode last failed the eligibility check, with the time it did. */
 const printModeIneligibleAt = new Map<string, number>();
 
-/** Forgets remembered print-mode eligibility rejections (tests, account switches). */
+/** Collections in progress and the last successful result, per host (agy binary + profile). */
+const usageInflight = new Map<string, Promise<ProviderUsageResult>>();
+const usageLastOk = new Map<string, { at: number; result: ProviderUsageResult }>();
+
+/** Forgets remembered print-mode rejections and reusable results (tests, account switches). */
 export function resetAntigravityUsageProbeState(): void {
   printModeIneligibleAt.clear();
+  usageInflight.clear();
+  usageLastOk.clear();
 }
 
 const isOkUsage = (result: ProviderUsageResult | null): result is ProviderUsageResult =>
@@ -456,6 +465,32 @@ export async function readAntigravityProviderUsage(options?: {
     return { supported: true, usage: { status: "not_installed" } };
   }
 
+  const probeKey = JSON.stringify([resolvedCommand, resolveAntigravityProfileArgs(env)]);
+  const reusable = usageLastOk.get(probeKey);
+  if (reusable && now() - reusable.at < USAGE_RESULT_REUSE_MS) return reusable.result;
+  const running = usageInflight.get(probeKey);
+  if (running) return running;
+  const collection = collectAntigravityUsage(resolvedCommand, probeKey, cwd, env, options, now, remaining)
+    .then(result => {
+      if (isOkUsage(result)) usageLastOk.set(probeKey, { at: now(), result });
+      return result;
+    })
+    .finally(() => {
+      if (usageInflight.get(probeKey) === collection) usageInflight.delete(probeKey);
+    });
+  usageInflight.set(probeKey, collection);
+  return collection;
+}
+
+async function collectAntigravityUsage(
+  resolvedCommand: string,
+  probeKey: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  options: Parameters<typeof readAntigravityProviderUsage>[0],
+  now: () => number,
+  remaining: () => number,
+): Promise<ProviderUsageResult> {
   const readViaAcp = options?.readViaAcp ?? readAntigravityUsageViaAcp;
   const tryAcp = async (): Promise<ProviderUsageResult | null> => {
     const budget = remaining();
@@ -466,7 +501,6 @@ export async function readAntigravityProviderUsage(options?: {
   // A host whose print mode was just rejected for its region keeps being rejected, so skip the
   // ~3 s rejection and go straight to agy acp. Print mode still runs when agy acp fails, which
   // reports sign-in problems and notices when the rejection is gone.
-  const probeKey = JSON.stringify([resolvedCommand, resolveAntigravityProfileArgs(env)]);
   const ineligibleAt = printModeIneligibleAt.get(probeKey);
   const skipPrintMode = ineligibleAt !== undefined && now() - ineligibleAt < PRINT_MODE_INELIGIBLE_TTL_MS;
   if (!skipPrintMode) printModeIneligibleAt.delete(probeKey);

@@ -647,6 +647,41 @@ test('falls back to print mode when agy acp fails after a remembered rejection',
   assert.equal(acpCalls, 1);
 });
 
+test('shares one collection between concurrent usage requests', async () => {
+  let printCalls = 0;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const execFile = async () => { printCalls += 1; await gate; return { stdout: SAMPLE_USAGE_JSON, stderr: '' }; };
+  const first = readAntigravityProviderUsage({ resolveCommand: () => '/usr/bin/agy', execFile });
+  const second = readAntigravityProviderUsage({ resolveCommand: () => '/usr/bin/agy', execFile });
+  await new Promise(resolve => setImmediate(resolve));
+  release();
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(printCalls, 1);
+  assert.equal(a.usage.status, 'ok');
+  assert.equal(b, a);
+});
+
+test('reuses a fresh successful result for 20 seconds, but not errors', async () => {
+  const clock = fakeClock();
+  let calls = 0;
+  const ok = async () => { calls += 1; return { stdout: SAMPLE_USAGE_JSON, stderr: '' }; };
+  await readAntigravityProviderUsage({ resolveCommand: () => '/usr/bin/agy', now: clock.now, execFile: ok });
+  clock.advance(19_000);
+  await readAntigravityProviderUsage({ resolveCommand: () => '/usr/bin/agy', now: clock.now, execFile: ok });
+  assert.equal(calls, 1);
+  clock.advance(2_000);
+  await readAntigravityProviderUsage({ resolveCommand: () => '/usr/bin/agy', now: clock.now, execFile: ok });
+  assert.equal(calls, 2);
+
+  resetAntigravityUsageProbeState();
+  let failing = 0;
+  const signedOut = async () => { failing += 1; throw Object.assign(new Error('You are currently not signed in.'), { stdout: '', stderr: '' }); };
+  await readAntigravityProviderUsage({ resolveCommand: () => '/usr/bin/agy', now: clock.now, execFile: signedOut });
+  await readAntigravityProviderUsage({ resolveCommand: () => '/usr/bin/agy', now: clock.now, execFile: signedOut });
+  assert.equal(failing, 2);
+});
+
 const FAKE_AGY_ACP = `
 import { appendFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
