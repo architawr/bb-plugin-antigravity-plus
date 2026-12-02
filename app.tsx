@@ -4,6 +4,7 @@ import {
   definePluginApp,
   experimental_useAppPanel,
   experimental_useRpcQuery,
+  experimental_useSidebarThreads,
   experimental_useTabVisible,
   useSettings,
   type ExperimentalThreadContextSegmentInput,
@@ -16,6 +17,12 @@ import {
   type SwarmMember,
   type SwarmMessage,
 } from "./swarm-contract.ts";
+import {
+  ANTIGRAVITY_PROVIDER_ID,
+  createThreadErrorRowStatusController,
+} from "./thread-error-status.ts";
+
+const errorRowStatusController = createThreadErrorRowStatusController(ANTIGRAVITY_PROVIDER_ID);
 
 const POLL_INTERVAL_MS = 2500;
 const RECENT_SWARM_AUTO_OPEN_WINDOW_MS = 2 * 60 * 1000;
@@ -477,7 +484,39 @@ function SwarmContextSummary({ threadId }: ExperimentalThreadContextSegmentProps
   );
 }
 
+function AntigravityErrorStatusOverlay() {
+  const sidebar = experimental_useSidebarThreads();
+
+  useEffect(() => {
+    if (sidebar.status !== "ready") return;
+    errorRowStatusController.syncThreads(sidebar.threads);
+  }, [sidebar.status, sidebar.threads]);
+
+  useEffect(() => () => errorRowStatusController.clear(), []);
+
+  return null;
+}
+
 export default definePluginApp((app) => {
+  app.contentScripts?.register({
+    id: "error-status",
+    mount({ signal, experimental_setThreadRowStatus }) {
+      if (!experimental_setThreadRowStatus) return;
+      const detach = errorRowStatusController.attachSetter(experimental_setThreadRowStatus);
+      const onAbort = () => detach();
+      signal.addEventListener("abort", onAbort, { once: true });
+      return () => {
+        signal.removeEventListener("abort", onAbort);
+        detach();
+      };
+    },
+  });
+
+  app.slots.experimental_appOverlay({
+    id: "error-status-sync",
+    component: AntigravityErrorStatusOverlay,
+  });
+
   app.slots.experimental_tab({
     id: "swarm",
     title: "Swarm",

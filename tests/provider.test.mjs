@@ -33,6 +33,7 @@ test('registers a native ACP provider without changing credentials or bypassing 
   assert.equal(provider.id, 'antigravity-plus');
   assert.equal(provider.displayName, 'Antigravity Provider +');
   assert.equal(provider.icon, './assets/provider.svg');
+  assert.equal(provider.completedTurnDisplay, 'flat');
   assert.deepEqual(provider.composerActions, ['plan']);
   assert.equal(provider.capabilities.supportsNativeUserQuestion, true);
   const spec = experimental_acpLaunchSpecSchema.parse(provider.experimental_bridgeOptions.acpLaunchSpec);

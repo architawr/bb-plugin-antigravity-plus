@@ -11,11 +11,12 @@ Contributions, bug reports, and focused pull requests are welcome.
 
 ## Code and security rules
 
+- **Read [AGENTS.md](AGENTS.md) before changing runtime code.** It holds the runtime invariants, module ownership map, enforcement table, and change routing table.
 - **Preserve security invariants.** Do not construct shell commands, bypass approval prompts, parse credentials, or add telemetry. Keep subprocesses on fixed `execFile` arguments or BB's shared ACP bridge. See [SECURITY.md](SECURITY.md).
 - **Keep module boundaries narrow and acyclic.** Hide internal file formats and helpers inside the module that owns them instead of exporting internals. `npm run check:release` fails on circular runtime imports or missing `package.json` `files` entries.
 - **Test real behavior.** Prefer tests that exercise the real host bridge (`tests/host-bridge-fixture.mjs`) and the pinned `@get-bb/plugin-sdk` bridge over unit tests that mirror internal helpers.
 - **Keep tests isolated from `$HOME/.bb`.** Tests must never read or write the real user home directory. CI fails if `.bb` appears under the isolated test home.
-- **Keep settings and docs in sync.** Any new or renamed setting in `server.ts` must also be updated in `README.md`, `SECURITY.md`, and `skills/antigravity-plus/SKILL.md`. `npm run check:release` enforces this parity.
+- **Keep settings and docs in sync.** Any new or renamed setting in `server.ts` must also be updated in `README.md`, `SECURITY.md`, and `skills/antigravity-plus/SKILL.md`. `npm run check:release` enforces this parity. Behavior, approval, or subprocess changes also update `docs/FEATURES.md` and `docs/REVIEW.md`.
 
 ## Required local checks
 

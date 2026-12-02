@@ -4,12 +4,12 @@ This document defines the repeatable validation, release, and marketplace update
 
 ## 1. Automated CI checks (every PR and push)
 
-[`.github/workflows/checks.yml`](../.github/workflows/checks.yml) runs read-only checks on Ubuntu. The typecheck and test job runs on Node 22 and 24.
+[`.github/workflows/checks.yml`](../.github/workflows/checks.yml) runs read-only checks in three jobs.
 
-1. **Typecheck, tests, and release gate:**
+1. **Typecheck, tests, and release gate** (`ubuntu-latest` on Node 22 and 24, `macos-latest` on Node 24, and `windows-latest` on Node 24):
    - `npm ci --ignore-scripts`
    - `npm run check` (`tsc --noEmit`)
-   - `npm test` runs with `BB_ANTIGRAVITY_TASK_STATE_DIR` unset and an isolated `HOME` and `USERPROFILE` at `$RUNNER_TEMP/antigravity-test-home.*`. CI fails if the tests create `.bb` there.
+   - Isolated `npm test` runs with `BB_ANTIGRAVITY_TASK_STATE_DIR` unset and a fresh temporary `HOME` and `USERPROFILE`. CI fails if the tests create `.bb` there.
    - Committed-change whitespace check (`git diff --check <base>..HEAD` on PRs, `git show --check --format="" HEAD` on pushes).
    - `npm run check:release` (`scripts/check-release.mjs`), which enforces:
      - The SDK's `validatePluginProviderDeclaration` and `registerSettingDescriptors` accept the runtime provider declaration and settings.
@@ -18,12 +18,14 @@ This document defines the repeatable validation, release, and marketplace update
      - `PLUGIN_OVERVIEW.md` leads with an outcome paragraph (no leading `#`/`##` heading), stays at or under 2,800 characters (hard marketplace max 4,000), has no `# ` H1 title, no raw HTML, no tables, no images, HTTPS links only, zero em dashes, and zero banned marketplace buzzwords. `package.json` `bb.description` stays at or under 140 characters.
      - Every screenshot in `package.json` `bbMarketplace.screenshots` exists in `assets/screenshots/`, is embedded in `README.md`, is at most 2 MiB, and is at least 1200 px wide (with no unreferenced leftover screenshots).
      - Zero local home paths (`/Users/...`, `/home/...`), personal email addresses, or stale upstream references in tracked files.
-     - Runtime modules import cleanly in a fresh Node process without creating `.bb` in an isolated home or leaving active timers or handles.
+     - Every runtime `.ts` module reachable from `server.ts` and `host.ts` imports cleanly in a fresh Node process without creating `.bb` in an isolated home or leaving active timers or handles.
      - Plugin `.ts` and `.tsx` runtime files contain no shell-enabled subprocess calls (`shell: true`, `exec`/`execSync`, or shell `-c`/`/c` flags), and `dist/` stays untracked in Git.
      - `npm pack --dry-run --ignore-scripts` contains all required entrypoints and excludes `.map`, `.env`, and scratch files.
-   - `npm audit --audit-level=low`
    - `npm pack --dry-run --ignore-scripts`
-2. **Secret scan:**
+2. **Dependency audit** (`ubuntu-latest` on Node 24):
+   - `npm ci --ignore-scripts`
+   - `npm audit --audit-level=low`
+3. **Secret scan** (`ubuntu-latest`):
    - Pinned Gitleaks binary (`v8.30.1`, SHA-256 verified) scanning full Git history (`--redact`).
 
 ## 2. Local pre-release checklist (before tagging `vX.Y.Z`)

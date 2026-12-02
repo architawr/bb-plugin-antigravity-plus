@@ -88,5 +88,5 @@ test('follows agy --gemini-dir and --app-data-dir', () => {
   assert.equal(resolveAgyAppDataDir(['acp'], '/home/u'), join('/home/u', '.gemini', 'antigravity-cli'));
   assert.equal(resolveAgyAppDataDir(['acp', '--gemini-dir', '/g'], '/home/u'), join('/g', 'antigravity-cli'));
   assert.equal(resolveAgyAppDataDir(['acp', '--gemini_dir=g2', '--app-data-dir', 'custom'], '/home/u'), join('/home/u', 'g2', 'custom'));
-  assert.equal(resolveAgyAppDataDir(['acp', '--app_data_dir=/abs'], '/home/u'), '/abs');
+  assert.equal(resolveAgyAppDataDir(['acp', '--app_data_dir=/abs'], '/home/u'), join('/abs'));
 });
