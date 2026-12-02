@@ -31,8 +31,10 @@ resumes, forks, changes accounts, or shuts down.
   session, so the staged settings belong to that new worker.
 - `dialect.ts` uses SDK types for items and presentations. Use `detail` and
   `badge` for tool cards. Let the compiler check the dialect without `as any`.
-- `acp-proxy.ts` owns restore, fork, and instruction handling on the ACP wire.
-  `profile-bindings.ts` binds the BB thread and sessions to their local profile.
+- `acp-proxy.ts` owns restore, fork, instruction handling, and denied-permission
+  follow-up on the ACP wire. Route proxy-originated requests through `request()`
+  and session teardown through `clearSession()`. `profile-bindings.ts` binds the
+  BB thread and sessions to their local profile.
 
 ## Enforcement
 
@@ -42,7 +44,7 @@ resumes, forks, changes accounts, or shuts down.
 | Argument-vector subprocesses and sanitized probes | Release gate and host tests | Static and behavioral |
 | Approval and restore policy | Real SDK bridge tests | Protocol |
 | Canonical presentation and host RPC schemas | TypeScript and SDK test fixtures | Type and protocol |
-| No home writes or hanging import handles | Isolated suite and fresh-process release gate | Process |
+| No home writes or hanging import handles | Isolated suite (Ubuntu, macOS, Windows) and derived fresh-process release gate | Process |
 | Runtime sources ship and build outputs stay out of Git | Release gate | Packaging |
 
 ## Where to make changes
@@ -50,9 +52,9 @@ resumes, forks, changes accounts, or shuts down.
 | Requested change | Start here | Check or update |
 | --- | --- | --- |
 | Resume, fork, or auth reload | `host.ts`, `acp-proxy.ts`, `profile-bindings.ts` | Proxy and host contracts, security docs |
-| Tool cards, approvals, or mode | `dialect.ts`, `host.ts`, `subagents.ts` | SDK bridge tests and feature docs |
+| Tool cards, approvals, or mode | `dialect.ts`, `host.ts`, `subagents.ts` | SDK bridge tests, `docs/FEATURES.md`, `docs/REVIEW.md` |
 | Background tasks, quotas, or compaction | The matching tracker | Tracker tests and outbound order |
-| Provider settings or installation | `server.ts`, `maintenance.ts`, `usage.ts` | Release parity and settings docs |
+| Provider settings, usage, or installation | `server.ts`, `maintenance.ts`, `usage.ts` | Release parity, host usage caches keyed on `auth-state.ts`, `docs/FEATURES.md`, `docs/REVIEW.md` |
 | Package or marketplace metadata | `package.json`, `docs/marketplace-entry.template.json` | Release gate and overview budget |
 
 ## Verification

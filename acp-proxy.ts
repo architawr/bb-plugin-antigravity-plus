@@ -793,14 +793,7 @@ export class AgyAcpProxy {
           this.newSessionRequests.set(message.id, { cwd: params.cwd, mcpServers: params.mcpServers });
           break;
         case "session/close":
-          if (typeof params.sessionId === "string") {
-            this.sessions.delete(params.sessionId);
-            this.cancelledSessions.delete(params.sessionId);
-            this.deniedSessions.delete(params.sessionId);
-            for (const [id, request] of this.permissionRequests) {
-              if (request.sessionId === params.sessionId) this.permissionRequests.delete(id);
-            }
-          }
+          if (typeof params.sessionId === "string") this.clearSession(params.sessionId);
           break;
         case "session/load":
         case "session/resume":
@@ -924,6 +917,15 @@ export class AgyAcpProxy {
     this.options.toClient(line);
   }
 
+  private clearSession(sessionId: string): void {
+    this.sessions.delete(sessionId);
+    this.cancelledSessions.delete(sessionId);
+    this.deniedSessions.delete(sessionId);
+    for (const [id, request] of this.permissionRequests) {
+      if (request.sessionId === sessionId) this.permissionRequests.delete(id);
+    }
+  }
+
   private notePermissionReply(message: Json): void {
     const request = this.permissionRequests.get(message.id);
     if (!request) return;
@@ -953,29 +955,15 @@ export class AgyAcpProxy {
   private continueAfterDenial(response: Json, sessionId: string): boolean {
     if (!this.deniedSessions.delete(sessionId)) return false;
     if (response.result?.stopReason !== "end_turn" || this.cancelledSessions.has(sessionId)) return false;
-    const id = `${INTERNAL_ID_PREFIX}${++this.seq}`;
-    this.followUpBlocked++;
-    this.internal.set(id, followUp => {
-      try {
+    this.request(
+      "session/prompt",
+      { sessionId, prompt: [{ type: "text", text: DENIED_PERMISSION_FOLLOW_UP }] },
+      followUp => {
         this.deniedSessions.delete(sessionId);
         this.options.toClient(JSON.stringify(followUp.error ? response : { ...followUp, id: response.id }));
-      } finally {
-        this.followUpBlocked = Math.max(0, this.followUpBlocked - 1);
-        this.drain();
-      }
-    });
-    try {
-      this.options.toAgent(JSON.stringify({
-        jsonrpc: "2.0",
-        id,
-        method: "session/prompt",
-        params: { sessionId, prompt: [{ type: "text", text: DENIED_PERMISSION_FOLLOW_UP }] },
-      }));
-    } catch (error) {
-      this.internal.delete(id);
-      this.followUpBlocked = Math.max(0, this.followUpBlocked - 1);
-      throw error;
-    }
+      },
+      { block: "requests-only" },
+    );
     return true;
   }
 
@@ -1070,18 +1058,33 @@ export class AgyAcpProxy {
     });
   }
 
-  private request(method: string, params: Json, onResponse: (response: Json) => void): void {
+  private request(
+    method: string,
+    params: Json,
+    onResponse: (response: Json) => void,
+    options?: { block?: "all" | "requests-only" },
+  ): void {
     const id = `${INTERNAL_ID_PREFIX}${++this.seq}`;
-    this.blocked++;
+    const requestsOnly = options?.block === "requests-only";
+    if (requestsOnly) this.followUpBlocked++;
+    else this.blocked++;
     this.internal.set(id, response => {
       try {
         onResponse(response);
       } finally {
-        this.blocked = Math.max(0, this.blocked - 1);
+        if (requestsOnly) this.followUpBlocked = Math.max(0, this.followUpBlocked - 1);
+        else this.blocked = Math.max(0, this.blocked - 1);
         this.drain();
       }
     });
-    this.options.toAgent(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+    try {
+      this.options.toAgent(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+    } catch (error) {
+      this.internal.delete(id);
+      if (requestsOnly) this.followUpBlocked = Math.max(0, this.followUpBlocked - 1);
+      else this.blocked = Math.max(0, this.blocked - 1);
+      throw error;
+    }
   }
 
   private drain(): void {
