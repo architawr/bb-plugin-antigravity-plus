@@ -189,7 +189,7 @@ export function normalizeAntigravityUsageOutput(stdout: string): ProviderUsageRe
 /** Normalizes the `RetrieveUserQuotaSummary` response of the language server inside `agy acp`. */
 export function normalizeLanguageServerQuota(raw: unknown): ProviderUsageResult | null {
   const parsed = languageServerQuotaSchema.safeParse(raw);
-  if (!parsed.success) return null;
+  if (!parsed.success || !parsed.data.response.groups.some(group => group.buckets.some(bucket => !bucket.disabled))) return null;
   return usageResultFromGroups(parsed.data.response.groups.map(group => ({
     name: group.displayName,
     buckets: group.buckets.map((bucket): AgyBucket => ({
@@ -225,7 +225,6 @@ function usageResultFromGroups(groups: Array<{ name: string | null; buckets: Agy
     }
   }
 
-  if (!windows.length) return null;
   return {
     supported: true,
     usage: {
