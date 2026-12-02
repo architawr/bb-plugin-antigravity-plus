@@ -669,6 +669,24 @@ test('shares one collection between concurrent usage requests', async () => {
   assert.equal(b, a);
 });
 
+test('a result finishing after reset cannot refill the quota cache', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const pending = readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    execFile: async () => { await gate; return { stdout: SAMPLE_USAGE_JSON, stderr: '' }; },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  resetAntigravityUsageProbeState();
+  release();
+  await pending;
+  const fresh = await readAntigravityProviderUsage({
+    resolveCommand: () => '/usr/bin/agy',
+    execFile: async () => { throw new Error('You are currently not signed in.'); },
+  });
+  assert.equal(fresh.usage.status, 'unauthenticated');
+});
+
 test('reuses a fresh successful result for 20 seconds, but not errors', async () => {
   const clock = fakeClock();
   let calls = 0;
