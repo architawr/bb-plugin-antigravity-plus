@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -9,6 +10,7 @@ import {
   providerInstallationRunResultSchema,
   providerInstallationStatusSchema,
 } from '@get-bb/plugin-sdk/provider-bridge';
+import { findEmptyLocalImageError } from '../host.ts';
 import { BB_SUBAGENT_DELEGATION_INSTRUCTIONS } from '../subagents.ts';
 import { sessionParams, setupFakeAgy, withHost } from './host-bridge-fixture.mjs';
 
@@ -439,5 +441,100 @@ test('the registered SDK dialect preserves long command cards and honors the thr
       assert.equal(close.presentation.detail, enabled ? expected.slice(0, 277) + '...' : undefined);
       assert.equal((await call('thread/stop', { threadId: base.threadId, providerThreadId: started.result.providerThreadId, intent: 'release', activeTurnId: null })).result?.ok, true);
     }
+  });
+});
+
+test('host rejects 0-byte localImage attachments fail-closed with a clear filename error and allows recovery', posix, async t => {
+  const { root, env } = setupFakeAgy(t, recorder);
+  const recordPath = join(root, 'acp.jsonl');
+  const emptyPng = join(root, 'IMG_0902-empty.PNG');
+  const secondEmptyPng = join(root, 'IMG_0903-empty.png');
+  const validPng = join(root, 'valid.png');
+  const missingPng = join(root, 'missing.png');
+  writeFileSync(emptyPng, Buffer.alloc(0));
+  writeFileSync(secondEmptyPng, Buffer.alloc(0));
+  writeFileSync(validPng, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+  const base = sessionParams(root, 'empty-image-guard');
+  await withHost({ ...env, RECORD_FILE: recordPath }, async ({ call, waitFor, messages }) => {
+    const startRejected = await call('thread/start', {
+      ...base,
+      input: [
+        { type: 'text', text: 'Inspect these screenshots' },
+        { type: 'localImage', path: validPng },
+        { type: 'localImage', path: emptyPng },
+      ],
+    });
+    assert.equal(startRejected.error?.code, -32000, JSON.stringify(startRejected));
+    assert.match(startRejected.error.message, /IMG_0902-empty\.PNG/);
+    assert.match(startRejected.error.message, /0 bytes/);
+    assert.ok(!startRejected.error.message.includes(root), 'must not leak full local directory path');
+    assert.equal(existsSync(recordPath), false, 'must fail before launching agy');
+
+    const started = await call('thread/start', base);
+    const providerThreadId = started.result?.providerThreadId;
+    assert.ok(providerThreadId, JSON.stringify(started));
+
+    const turnRejected = await call('turn/start', {
+      ...base,
+      providerThreadId,
+      clientRequestId: 'creq_23456789cd',
+      input: [
+        { type: 'localImage', path: emptyPng },
+        { type: 'localImage', path: secondEmptyPng },
+        { type: 'localImage', path: emptyPng },
+      ],
+    });
+    assert.equal(turnRejected.error?.code, -32000, JSON.stringify(turnRejected));
+    assert.match(turnRejected.error.message, /"IMG_0902-empty\.PNG", "IMG_0903-empty\.png"/);
+
+    const steerRejected = await call('turn/steer', {
+      ...base,
+      providerThreadId,
+      expectedTurnId: 'turn-1',
+      clientRequestId: 'creq_23456789ef',
+      input: [{ type: 'localImage', path: emptyPng }],
+    });
+    assert.equal(steerRejected.error?.code, -32000, JSON.stringify(steerRejected));
+    assert.match(steerRejected.error.message, /IMG_0902-empty\.PNG/);
+
+    const from = messages.length;
+    const recovered = await call('turn/start', {
+      ...base,
+      providerThreadId,
+      clientRequestId: 'creq_23456789gh',
+      input: [
+        { type: 'text', text: 'Continue with valid and missing images' },
+        { type: 'localImage', path: validPng },
+        { type: 'localImage', path: missingPng },
+      ],
+    });
+    assert.ok(recovered.result, JSON.stringify(recovered));
+    await waitFor(message => messages.indexOf(message) >= from &&
+      message.params?.deltas?.some(delta => delta.kind === 'turn.boundary'));
+  });
+});
+
+test('findEmptyLocalImageError validates 0-byte localImage files across platforms without rejecting missing paths or directories', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-empty-img-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const emptyFile = join(dir, 'empty.PNG');
+  const validFile = join(dir, 'valid.png');
+  writeFileSync(emptyFile, Buffer.alloc(0));
+  writeFileSync(validFile, Buffer.from([1, 2, 3, 4]));
+
+  assert.equal(findEmptyLocalImageError({ id: 1, method: 'turn/start', params: { input: [{ type: 'localImage', path: validFile }] } }), null);
+  assert.equal(findEmptyLocalImageError({ id: 2, method: 'turn/start', params: { input: [{ type: 'localImage', path: join(dir, 'missing.png') }] } }), null);
+  assert.equal(findEmptyLocalImageError({ id: 3, method: 'turn/start', params: { input: [{ type: 'localImage', path: dir }] } }), null);
+  assert.equal(findEmptyLocalImageError({ id: 4, method: 'thread/resume', params: { input: [{ type: 'localImage', path: emptyFile }] } }), null);
+
+  const err = findEmptyLocalImageError({
+    id: 'req-5',
+    method: 'turn/start',
+    params: { input: [{ type: 'text', text: 'hi' }, { type: 'localImage', path: emptyFile }] },
+  });
+  assert.deepEqual(err, {
+    id: 'req-5',
+    message: 'Attached image "empty.PNG" is empty (0 bytes) on disk, so Antigravity cannot read it. Re-attach the image or send a fresh copy.',
   });
 });

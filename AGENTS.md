@@ -22,7 +22,8 @@ resumes, forks, changes accounts, or shuts down.
 
 - `runtime-primitives.ts` owns atomic writes, locks, subprocess environment
   sanitization, and bounded collections. It imports only Node modules.
-- `host.ts` admits the original request, enriches options and instructions,
+- `host.ts` rejects empty (0-byte) `localImage` attachments before admission,
+  admits the original request, enriches options and instructions,
   then stages the launch before forwarding to the SDK. Roll back pending
   admission, auth state, and per-thread policy if forwarding throws.
 - Keep outbound order as `backgroundTasks`, `closeOpenAssistantStream`,
@@ -35,6 +36,12 @@ resumes, forks, changes accounts, or shuts down.
   follow-up on the ACP wire. Route proxy-originated requests through `request()`
   and session teardown through `clearSession()`. `profile-bindings.ts` binds the
   BB thread and sessions to their local profile.
+- `thread-error-status.ts` and `app.tsx` keep a quiet persistent `CircleX`
+  sidebar row status on visible failed `antigravity-plus` threads after BB
+  clears its unread-error icon. Any future fast-failure notification hooks onto
+  `bb.events.on("thread.failed", ...)` in `server.ts` using the same provider
+  filter. `server.ts` declares `completedTurnDisplay: "flat"` so mid-turn
+  assistant messages stay inline.
 
 ## Enforcement
 
@@ -55,6 +62,7 @@ resumes, forks, changes accounts, or shuts down.
 | Tool cards, approvals, or mode | `dialect.ts`, `host.ts`, `subagents.ts` | SDK bridge tests, `docs/FEATURES.md`, `docs/REVIEW.md` |
 | Background tasks, quotas, or compaction | The matching tracker | Tracker tests and outbound order |
 | Provider settings, usage, or installation | `server.ts`, `maintenance.ts`, `usage.ts` | Release parity, host usage caches keyed on `auth-state.ts`, `docs/FEATURES.md`, `docs/REVIEW.md` |
+| Sidebar error status or failure alerts | `thread-error-status.ts`, `app.tsx`, `server.ts` | Error-status tests, `npm run build`, `npm run check:release`, `docs/FEATURES.md` |
 | Package or marketplace metadata | `package.json`, `docs/marketplace-entry.template.json` | Release gate and overview budget |
 
 ## Verification

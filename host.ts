@@ -18,11 +18,50 @@ import { ensureStableProxyHostFile, resolveAntigravityCommand, resolveAntigravit
 import { AGY_ACP_PROXY_FLAG, createSessionInstructionsCoordinator, runAgyAcpProxy } from "./acp-proxy.ts";
 import { resolveAgyAppDataDir } from "./agy-fork.ts";
 import { readAgyAuthStateStamp } from "./auth-state.ts";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { statSync } from "node:fs";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const isAcpProxyProcess = process.argv[2] === AGY_ACP_PROXY_FLAG;
 const MAX_TRACKED_SANDBOX_ESCAPES = 500;
+const LOCAL_IMAGE_INPUT_METHODS = new Set(["thread/start", "turn/start", "turn/steer"]);
+
+export function findEmptyLocalImageError(parsed: unknown): { id: string | number; message: string } | null {
+  if (!parsed || typeof parsed !== "object") return null;
+  const req = parsed as { id?: unknown; method?: unknown; params?: { input?: unknown } };
+  if ((typeof req.id !== "string" && typeof req.id !== "number") || typeof req.method !== "string") return null;
+  if (!LOCAL_IMAGE_INPUT_METHODS.has(req.method)) return null;
+  const input = req.params?.input;
+  if (!Array.isArray(input) || input.length === 0) return null;
+
+  const emptyNames: string[] = [];
+  const seen = new Set<string>();
+  for (const item of input) {
+    if (!item || typeof item !== "object") continue;
+    const candidate = item as { type?: unknown; path?: unknown };
+    if (candidate.type !== "localImage" || typeof candidate.path !== "string" || candidate.path.length === 0) continue;
+    let size: number;
+    try {
+      const info = statSync(candidate.path);
+      if (!info.isFile()) continue;
+      size = info.size;
+    } catch {
+      continue;
+    }
+    if (size === 0) {
+      const name = basename(candidate.path) || "image";
+      if (!seen.has(name)) {
+        seen.add(name);
+        emptyNames.push(name);
+      }
+    }
+  }
+  if (emptyNames.length === 0) return null;
+  const message = emptyNames.length === 1
+    ? `Attached image "${emptyNames[0]}" is empty (0 bytes) on disk, so Antigravity cannot read it. Re-attach the image or send a fresh copy.`
+    : `Attached images ${emptyNames.map(name => `"${name}"`).join(", ")} are empty (0 bytes) on disk, so Antigravity cannot read them. Re-attach them or send fresh copies.`;
+  return { id: req.id, message };
+}
 
 let rawStdoutWrite: typeof process.stdout.write | null = null;
 let trackerInstance: ReturnType<typeof createBackgroundTaskTracker> | null = null;
@@ -670,6 +709,9 @@ export const experimental_providerBridge = {
     ensureStdoutFilter();
     let parsed: unknown;
     try { parsed = JSON.parse(line); } catch { parsed = null; }
+    // Reject 0-byte localImage attachments before mutating profile or launch state.
+    const emptyImageError = findEmptyLocalImageError(parsed);
+    if (emptyImageError) return writeRequestError(emptyImageError);
     // Admission checks the original launch profile before the request can change runtime state.
     const profile = getProfileBindings();
     const profileError = profile.handleRequest(parsed);
