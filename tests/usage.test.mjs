@@ -498,6 +498,9 @@ test('normalizes the agy acp language server quota summary like agy -p /usage', 
     { label: 'Claude/GPT 7d', usedPercent: 100, resetsAt: '2026-11-11T22:11:24.000Z', kind: 'custom', model: null },
   ]);
   assert.equal(normalizeLanguageServerQuota({ groups: [] }), null);
+  const warmup = structuredClone(SAMPLE_LANGUAGE_SERVER_QUOTA);
+  for (const group of warmup.response.groups) group.buckets = [];
+  assert.equal(normalizeLanguageServerQuota(warmup), null);
 });
 
 test('falls back to agy acp when print mode rejects the account as ineligible', async () => {
