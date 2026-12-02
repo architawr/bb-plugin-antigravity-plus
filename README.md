@@ -204,7 +204,7 @@ BB thread -> Antigravity Provider + host -> BB shared ACP bridge -> ACP proxy ->
                                          \-> Host RPCs (readSwarmBoard, readAuthStateStamp) -> Swarm tab & usage cache
 ```
 
-The ACP proxy runs inside the plugin's host module. It prunes stored instructions only for deleted conversations in the active app data directory. Set `BB_AGY_ACP_PROXY=0` in the host environment (`bb machine env`) to connect directly to `agy acp` for troubleshooting. The proxy provides native system prompts, tip forking, `/compact` failure detection, and busy-prompt retries.
+The ACP proxy runs inside the plugin's host module. It prunes stored instructions only for deleted conversations in the active app data directory. Set `BB_AGY_ACP_PROXY=0` in the host environment (`bb machine env`) to connect directly to `agy acp` for troubleshooting. The proxy provides native system prompts, tip forking, `/compact` failure detection, busy-prompt retries, and one follow-up prompt after a denied permission request so the agent explains what it needed instead of ending the turn silently.
 
 ### Local development checks
 
