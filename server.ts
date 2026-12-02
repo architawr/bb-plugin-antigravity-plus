@@ -33,7 +33,7 @@ export default async function antigravity(bb: BbPluginApi) {
           try {
             const response = await hostClient.call(
               "readAuthStateStamp",
-              {},
+              { reloadMarker: authReload.getMarker(hostId) },
               { hostId, signal: AbortSignal.timeout(AUTH_STAMP_RPC_TIMEOUT_MS) },
             );
             return response.stamp;
@@ -43,7 +43,7 @@ export default async function antigravity(bb: BbPluginApi) {
         }
       : undefined,
   });
-  registerAntigravityAuthReload(bb, {
+  const authReload = registerAntigravityAuthReload(bb, {
     providerId: PROVIDER_ID,
     onReload: usageSource.clearCache,
   });

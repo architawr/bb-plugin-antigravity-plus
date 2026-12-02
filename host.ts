@@ -11,7 +11,7 @@ import { createSubagentController } from "./subagents.ts";
 import { BoundedSet, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
 import { readSwarmBoard } from "./swarm-board.ts";
 import { hostContract } from "./swarm-contract.ts";
-import { readAntigravityProviderUsage } from "./usage.ts";
+import { readAntigravityProviderUsage, resetAntigravityUsageProbeState } from "./usage.ts";
 import { createQuotaLimitTracker } from "./quota-limit.ts";
 import { AGY_LOGIN_COMMAND, MINIMUM_SUPPORTED_AGY_VERSION, planAntigravityInstallationRun, readAntigravityHealth, readAntigravityInstallationStatus } from "./maintenance.ts";
 import { ensureStableProxyHostFile, resolveAntigravityCommand, resolveAntigravityLaunchProfile, resolveAntigravityLaunchSpec, resolveAntigravityProfileArgs } from "./cli.ts";
@@ -769,15 +769,21 @@ export const experimental_providerBridge = {
   },
 };
 
+let usageReloadMarker: string | null = null;
+
 export default experimental_defineHostEntry({
   contract: hostContract,
   handlers: {
     readSwarmBoard: ({ providerThreadId }) => readSwarmBoard(providerThreadId, {
       appDataDir: getProfileBindings().getAppDataDir(providerThreadId.trim()),
     }),
-    readAuthStateStamp: () => ({
-      stamp: readAgyAuthStateStamp(resolveAgyAppDataDir(resolveAntigravityProfileArgs(process.env))) ?? null,
-    }),
+    readAuthStateStamp: ({ reloadMarker }) => {
+      if (reloadMarker !== undefined && reloadMarker !== usageReloadMarker) {
+        usageReloadMarker = reloadMarker;
+        resetAntigravityUsageProbeState();
+      }
+      return { stamp: readAgyAuthStateStamp(resolveAgyAppDataDir(resolveAntigravityProfileArgs(process.env))) ?? null };
+    },
   },
 });
 

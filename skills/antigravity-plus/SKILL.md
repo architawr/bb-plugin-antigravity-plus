@@ -68,3 +68,5 @@ Start a multi-agent swarm with `/swarm`. Antigravity supports pinning different 
 ## Reporting bugs and contributing
 
 If you hit a reproducible `antigravity-plus` bug, ask the user for confirmation before filing an issue at `https://github.com/tymshe/bb-plugin-antigravity-plus/issues` or opening a pull request. Strip private logs, tokens, account emails, and local paths before sharing, and follow `CONTRIBUTING.md` in the repository for any code changes.
+
+Quota collection shares a 25-second budget. Successful results can be reused for 20 seconds, and a regional eligibility rejection is remembered for 30 minutes per profile and auth stamp.

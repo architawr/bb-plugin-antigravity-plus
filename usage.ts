@@ -1,4 +1,6 @@
-import { sanitizeSubprocessEnv } from "./runtime-primitives.ts";
+import { readAgyAuthStateStamp } from "./auth-state.ts";
+import { resolveAgyAppDataDir } from "./agy-fork.ts";
+import { BoundedMap, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
 import { experimental_execHostFile } from "@get-bb/plugin-sdk/process";
 import type { ProviderUsageResult } from "@get-bb/plugin-sdk/provider-bridge";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
@@ -421,14 +423,17 @@ export async function readAntigravityUsageViaAcp(options: AcpQuotaReaderOptions)
 }
 
 /** Hosts (agy binary + profile) whose print mode last failed the eligibility check, with the time it did. */
-const printModeIneligibleAt = new Map<string, number>();
+const printModeIneligibleAt = new BoundedMap<string, number>(128);
 
 /** Collections in progress and the last successful result, per host (agy binary + profile). */
-const usageInflight = new Map<string, Promise<ProviderUsageResult>>();
-const usageLastOk = new Map<string, { at: number; result: ProviderUsageResult }>();
+const usageInflight = new BoundedMap<string, Promise<ProviderUsageResult>>(128);
+const usageLastOk = new BoundedMap<string, { at: number; result: ProviderUsageResult }>(128);
+
+let probeGeneration = 0;
 
 /** Forgets remembered print-mode rejections and reusable results (tests, account switches). */
 export function resetAntigravityUsageProbeState(): void {
+  probeGeneration++;
   printModeIneligibleAt.clear();
   usageInflight.clear();
   usageLastOk.clear();
@@ -474,14 +479,17 @@ export async function readAntigravityProviderUsage(options?: {
     return { supported: true, usage: { status: "not_installed" } };
   }
 
-  const probeKey = JSON.stringify([resolvedCommand, resolveAntigravityProfileArgs(env)]);
+  const profile = resolveAntigravityProfileArgs(env);
+  const stamp = readAgyAuthStateStamp(resolveAgyAppDataDir(profile));
+  const probeKey = JSON.stringify([resolvedCommand, profile, stamp]);
+  const generation = probeGeneration;
   const reusable = usageLastOk.get(probeKey);
   if (reusable && now() - reusable.at < USAGE_RESULT_REUSE_MS) return reusable.result;
   const running = usageInflight.get(probeKey);
   if (running) return running;
-  const collection = collectAntigravityUsage(resolvedCommand, probeKey, cwd, env, options, now, remaining)
+  const collection = collectAntigravityUsage(resolvedCommand, probeKey, cwd, env, options, now, remaining, generation)
     .then(result => {
-      if (isOkUsage(result)) usageLastOk.set(probeKey, { at: now(), result });
+      if (generation === probeGeneration && isOkUsage(result)) usageLastOk.set(probeKey, { at: now(), result });
       return result;
     })
     .finally(() => {
@@ -499,10 +507,10 @@ async function collectAntigravityUsage(
   options: Parameters<typeof readAntigravityProviderUsage>[0],
   now: () => number,
   remaining: () => number,
+  generation: number,
 ): Promise<ProviderUsageResult> {
   const readViaAcp = options?.readViaAcp ?? readAntigravityUsageViaAcp;
-  const tryAcp = async (): Promise<ProviderUsageResult | null> => {
-    const budget = remaining();
+  const tryAcp = async (budget = remaining()): Promise<ProviderUsageResult | null> => {
     if (budget < ACP_QUOTA_MIN_BUDGET_MS) return null;
     return readViaAcp({ command: resolvedCommand, cwd, env, timeoutMs: budget }).catch(() => null);
   };
@@ -514,7 +522,7 @@ async function collectAntigravityUsage(
   const skipPrintMode = ineligibleAt !== undefined && now() - ineligibleAt < PRINT_MODE_INELIGIBLE_TTL_MS;
   if (!skipPrintMode) printModeIneligibleAt.delete(probeKey);
   if (skipPrintMode) {
-    const early = await tryAcp();
+    const early = await tryAcp(Math.floor(remaining() / 2));
     if (isOkUsage(early)) return early;
   }
 
@@ -522,8 +530,10 @@ async function collectAntigravityUsage(
     resolvedCommand, cwd, env, options?.execFile, Math.min(USAGE_TIMEOUT_MS, Math.max(1, remaining())),
   );
   const ineligible = retryable && isIneligibleFailure(diagnostics);
-  if (ineligible) printModeIneligibleAt.set(probeKey, now());
-  else printModeIneligibleAt.delete(probeKey);
+  if (generation === probeGeneration) {
+    if (ineligible) printModeIneligibleAt.set(probeKey, now());
+    else printModeIneligibleAt.delete(probeKey);
+  }
   if (!retryable) return result;
   if (skipPrintMode) return ineligible ? ineligibleResult() : result;
 

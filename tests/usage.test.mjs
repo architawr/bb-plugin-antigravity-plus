@@ -584,13 +584,15 @@ test('gives the agy acp fallback only what is left of the usage budget', async (
 
 test('skips the agy acp fallback when print mode used up the budget', async () => {
   const clock = fakeClock();
+  let acpCalls = 0;
   const result = await readAntigravityProviderUsage({
     resolveCommand: () => '/usr/bin/agy',
     now: clock.now,
     budgetMs: 16_000,
     execFile: async () => { clock.advance(14_000); throw ineligiblePrintModeError(); },
-    readViaAcp: async () => { throw new Error('should not be called'); },
+    readViaAcp: async () => { acpCalls++; return null; },
   });
+  assert.equal(acpCalls, 0);
   assert.equal(result.usage.status, 'error');
   assert.match(result.usage.message, /not eligible in this machine's region/);
 });
@@ -600,7 +602,7 @@ test('goes straight to agy acp after print mode was rejected for the region', as
   let printCalls = 0;
   const execFile = async () => { printCalls += 1; throw ineligiblePrintModeError(); };
   const acpOk = async ({ timeoutMs }) => {
-    assert.equal(timeoutMs, 25_000);
+    assert.equal(timeoutMs, 12_500);
     return normalizeLanguageServerQuota(SAMPLE_LANGUAGE_SERVER_QUOTA);
   };
   const first = await readAntigravityProviderUsage({
@@ -737,9 +739,7 @@ test('reads quota from the agy acp language server and stops the process', async
       body: '{}',
       contentType: 'application/json',
     }]);
-    if (child.exitCode === null && child.signalCode === null) {
-      await new Promise(resolve => child.once('exit', resolve));
-    }
+    assert.ok(child.exitCode !== null || child.signalCode !== null);
   } finally {
     server.close();
     rmSync(dir, { recursive: true, force: true });

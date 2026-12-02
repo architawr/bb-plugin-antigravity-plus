@@ -109,7 +109,7 @@ export const hostContract = {
   ...swarmHostContract,
   readAuthStateStamp: {
     experimental_retryable: true,
-    input: z.object({}).strict(),
+    input: z.object({ reloadMarker: z.string().nullable().optional() }).strict(),
     output: authStateStampSchema,
   },
 } as const satisfies PluginRpcContract;
