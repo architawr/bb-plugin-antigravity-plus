@@ -326,6 +326,7 @@ export interface SessionCoordinatorError {
 }
 
 export interface SessionInstructionsCoordinatorOptions {
+  onAuthReload?: (threadId: string) => void;
   /** Resolves the thread's `agy` app data directory (used to stat `cache/acp-auth-state.json`). */
   resolveAppDataDir?: (request: unknown) => string | undefined;
   /** Optional stamp reader override for tests. Defaults to `readAgyAuthStateStamp`. */
@@ -532,6 +533,7 @@ export function createSessionInstructionsCoordinator(options?: SessionInstructio
           if (!stageForThread(record, threadId, stateDir, true)) {
             return reqId !== undefined ? { id: reqId, message: AUTH_RELOAD_GUARD_UNAVAILABLE } : undefined;
           }
+          options?.onAuthReload?.(threadId);
           writeHostAuthStateEnv(record, effectiveHostAuthState, !live.callerHadEnvVars);
           if (reqId !== undefined) {
             pendingAuthByRequestId.set(reqId, {

@@ -30,7 +30,9 @@ function isSensitiveWritePath(filePath: string): boolean {
   const posix = toPosixPath(filePath);
   if (!posix || posix.includes("\0")) return true;
   if (/^(?:[a-z]:\/(?:windows|program files(?: \(x86\))?|programdata)(?:\/|$)|\/\/)/i.test(posix)) return true;
-  if (SYSTEM_PREFIX.test(posix) && !(process.platform === "darwin" && /^\/var\/folders\//.test(posix))) return true;
+  const systemPath = process.platform === "darwin" ? posix.replace(/^\/private\//, "/") : posix;
+  const macTemp = process.platform === "darwin" && systemPath.startsWith("/var/folders/");
+  if (!macTemp && SYSTEM_PREFIX.test(systemPath)) return true;
   if (SENSITIVE_SUFFIX.test(posix) || /\/\.github\/workflows(\/|$)/i.test(posix)) return true;
   if (BINARY_EXT.test(posix)) return true;
   const segments = posix.split("/").filter(Boolean);
@@ -58,8 +60,8 @@ function writeRoot(raw: string, cwd: string | undefined): string | null {
     const rel = relative(resolve(cwd), resolve(cwd, raw));
     if (!rel || rel.startsWith("..") || isAbsolute(rel)) return null;
     const file = resolve(workspace, rel);
-    if (isSensitiveWritePath(file) || /^(?:\/private)?\/var\//.test(file) &&
-        !(process.platform === "darwin" && /^\/private\/var\/folders\//.test(file))) return null;
+    if (isSensitiveWritePath(file) || (process.platform === "win32" &&
+        rel.split(sep).some(part => /[:. ]$/.test(part) || part.includes(":")))) return null;
     if (realpathSync(dirname(file)) !== dirname(file)) return null;
     const info = lstatSync(file, { throwIfNoEntry: false });
     if (info && (!info.isFile() || info.nlink !== 1)) return null;
@@ -89,7 +91,7 @@ export interface SessionGrantControllerOptions {
 
 export function createSessionGrantController(options: SessionGrantControllerOptions) {
   const grantsByThread = new BoundedMap<string, BoundedSet<string>>(MAX_THREADS);
-  const pendingById = new BoundedMap<string | number, PendingGrantRequest>(MAX_PENDING_REQUESTS);
+  const pendingById = new BoundedMap<string | number, PendingGrantRequest | null>(MAX_PENDING_REQUESTS);
 
   /**
    * Inspects an outbound `interaction/request` from the ACP bridge:
@@ -141,9 +143,12 @@ export function createSessionGrantController(options: SessionGrantControllerOpti
     const id = msg.id;
     if (typeof id !== "string" && typeof id !== "number") return null;
     const pending = pendingById.get(id);
-    if (!pending) return null;
+    if (pending === undefined) return null;
     pendingById.delete(id);
 
+    if (pending === null) {
+      return JSON.stringify({ ...msg, result: { decision: "deny", grantedPermissions: null } });
+    }
     const result = asRecord(msg.result);
     if (!result) return null;
     if (result.decision === "allow_for_session") {
@@ -163,8 +168,8 @@ export function createSessionGrantController(options: SessionGrantControllerOpti
 
   function clearThread(threadId: string): void {
     grantsByThread.delete(threadId);
-    for (const [id, pending] of pendingById) {
-      if (pending.threadId === threadId) pendingById.delete(id);
+    for (const [id, pending] of [...pendingById]) {
+      if (pending?.threadId === threadId) pendingById.set(id, null);
     }
   }
 

@@ -80,17 +80,14 @@ test('allow_for_session grants only worktree file writes while blocking secrets 
       editStep('fc-agents', join(worktreeA, 'AGENTS.md')),
       // 6. Different worktreeB -> MUST prompt with allow_for_session scoped to worktreeB
       editStep('fc-other-wt', join(worktreeB, 'src', 'c.ts')),
-      // 7. Command npm test -> prompts with allow_for_session; user grants it
+      // Commands and tools retain the native per-call approval policy.
       commandStep('cmd-1', 'npm test'),
-      // 8. Same command npm test -> auto-approved by session grant
       commandStep('cmd-2', 'npm test'),
       // 9. Different command -> MUST prompt
       commandStep('cmd-3', 'npm run build'),
       // 10. Sandbox escape command -> MUST prompt and MUST NOT offer allow_for_session
       commandStep('cmd-escape', 'sudo true', true),
-      // 11. Custom tool -> prompts with allow_for_session; user grants it
       toolUseStep('tool-1', 'mcp_custom_fetch'),
-      // 12. Same custom tool -> auto-approved by session grant
       toolUseStep('tool-2', 'mcp_custom_fetch'),
       // 13. Different custom tool -> MUST prompt
       toolUseStep('tool-3', 'mcp_custom_delete'),
@@ -220,4 +217,26 @@ test('allow_for_session grants only worktree file writes while blocking secrets 
       m.params?.deltas?.some(d => d.kind === 'turn.boundary'),
     );
   });
+});
+
+test('file grants decline aliases and outside paths, and a reset denies a delayed answer', async t => {
+  const { createSessionGrantController } = await import('../session-grants.ts');
+  const { symlinkSync } = await import('node:fs');
+  const { root } = setupFakeAgy(t, agentFixture);
+  const workspace = join(realpathSync(root), 'repo');
+  mkdirSync(workspace);
+  const controller = createSessionGrantController({ getThreadCwd: () => workspace, replyToBridge: assert.fail });
+  const ask = (id, path) => controller.processOutboundMessage({
+    jsonrpc: '2.0', method: 'interaction/request', id,
+    params: { threadId: 'thread', payload: { kind: 'approval', availableDecisions: ['allow_once', 'deny'],
+      subject: { kind: 'file_change', writeScope: path } } },
+  });
+  assert.equal(ask(1, join(root, 'outside.txt')), 'unchanged');
+  symlinkSync(realpathSync(root), join(workspace, 'alias'), 'junction');
+  assert.equal(ask(2, join(workspace, 'alias', 'outside.txt')), 'unchanged');
+  assert.equal(ask(3, join(workspace, 'ordinary.ts')), 'modified');
+  controller.onSessionEnded('thread');
+  const response = controller.handleInboundResponse({ jsonrpc: '2.0', id: 3, result: { decision: 'allow_for_session' } });
+  assert.equal(JSON.parse(response).result.decision, 'deny');
+  assert.equal(ask(4, join(workspace, 'ordinary.ts')), 'modified');
 });

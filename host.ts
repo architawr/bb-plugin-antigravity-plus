@@ -81,6 +81,7 @@ function getQuotaLimits() {
 
 function getSessionInstructions() {
   return sessionInstructions ??= createSessionInstructionsCoordinator({
+    onAuthReload: threadId => sessionGrantController.onSessionEnded(threadId),
     resolveAppDataDir: request => resolveAntigravityLaunchProfile(request).appDataDir,
   });
 }
