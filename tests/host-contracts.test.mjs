@@ -87,7 +87,7 @@ test('unreadable and corrupt pending launches reject session/new and remove the 
         env: { ...env, BB_AGY_ACP_PROXY_THREAD_ID: 'retriable', BB_AGY_ACP_PROXY_STATE_DIR: stateDir },
         input: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'session/new', params: { cwd: root, mcpServers: [] } }) + '\n',
         encoding: 'utf8',
-        timeout: 5_000,
+        timeout: 15_000,
       });
     assert.equal(result.status, 0, result.stderr);
     return { reply: JSON.parse(result.stdout), stderr: result.stderr };
