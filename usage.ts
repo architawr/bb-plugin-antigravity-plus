@@ -225,6 +225,7 @@ function usageResultFromGroups(groups: Array<{ name: string | null; buckets: Agy
     }
   }
 
+  if (!windows.length) return null;
   return {
     supported: true,
     usage: {
@@ -392,12 +393,20 @@ export async function readAntigravityUsageViaAcp(options: AcpQuotaReaderOptions)
   } finally {
     if (child && child.exitCode === null && child.signalCode === null) {
       const running = child;
-      running.kill("SIGTERM");
-      const killTimer = setTimeout(() => running.kill("SIGKILL"), ACP_QUOTA_KILL_GRACE_MS);
-      killTimer.unref?.();
-      running.once("exit", () => clearTimeout(killTimer));
+      await new Promise<void>(resolve => {
+        const force = setTimeout(() => running.kill("SIGKILL"), ACP_QUOTA_KILL_GRACE_MS);
+        const deadline = setTimeout(finish, ACP_QUOTA_KILL_GRACE_MS * 2);
+        function finish() {
+          clearTimeout(force);
+          clearTimeout(deadline);
+          running.off("close", finish);
+          resolve();
+        }
+        running.once("close", finish);
+        running.kill("SIGTERM");
+      });
     }
-    await rm(logDir, { recursive: true, force: true }).catch(() => {});
+    await rm(logDir, { recursive: true, force: true, maxRetries: 2 }).catch(() => {});
   }
 }
 

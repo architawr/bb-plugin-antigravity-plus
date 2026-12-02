@@ -537,7 +537,8 @@ test('keeps the generic error when print mode and agy acp both fail for other re
 });
 
 test('does not try agy acp for auth, API-key, or successful print-mode results', async () => {
-  const readViaAcp = async () => { throw new Error('should not be called'); };
+  let acpCalls = 0;
+  const readViaAcp = async () => { acpCalls++; return null; };
   const cases = [
     [async () => { throw Object.assign(new Error('You are currently not signed in.'), { stdout: '', stderr: '' }); }, 'unauthenticated'],
     [async () => { throw Object.assign(new Error('OAuth session expired: invalid_grant'), { stdout: '', stderr: '' }); }, 'expired'],
@@ -547,6 +548,7 @@ test('does not try agy acp for auth, API-key, or successful print-mode results',
   for (const [execFile, status] of cases) {
     const result = await readAntigravityProviderUsage({ resolveCommand: () => '/usr/bin/agy', execFile, readViaAcp });
     assert.equal(result.usage.status, status);
+    assert.equal(acpCalls, 0);
   }
 });
 
