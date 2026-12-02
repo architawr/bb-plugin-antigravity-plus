@@ -160,7 +160,7 @@ Pick **Antigravity Provider +** (`antigravity-plus`) in BB's provider selector, 
 | Composer action | **`/plan`** | Selects Antigravity's native Plan mode ahead of Auto. Plan guides the agent to research and outline before editing. The permission picker still controls approvals. |
 | Permissions | **Accept edits** | Workspace edits run natively. Other ACP prompts follow your `acceptEditsApproval` setting (`Ask for each request` by default). |
 | Permissions | **Auto** | Antigravity reviews its own tool calls and asks you to approve escalations in BB. Auto requires `agy 1.5.4+`, account rollout, and the OS terminal sandbox. If the session lacks Auto, BB warns once per thread and uses Accept edits with user review. |
-| Permissions | **Allow for session** | Approval cards for non-sensitive file edits, exact commands inside the sandbox, and specific tools include **Allow for session** (in-memory for the active thread until `thread/stop`, `thread/discard`, or session reset). File-edit cards show the exact write root in `Session grant`, and sensitive paths (`.env`, `.git/`, keys, workflow files, agent configs, system paths) and sandbox-escape commands never offer session grants. |
+| Permissions | **Allow for session** | Approval cards for non-sensitive file edits inside the workspace or worktree include **Allow for session** (in-memory for the active thread until `thread/stop`, `thread/discard`, or session reset). File-edit cards show the exact write root in `Session grant`, and sensitive paths (`.env`, `.git/`, keys, workflow files, agent configs, system paths) and sandbox-escape commands never offer session grants. |
 | Permissions | **BB's own tools** | In every mode, calls to tools on BB's unambiguous `bb-bridge` MCP server (such as `check_ui` and enabled plugins' dynamic tools) run without a prompt, as in Claude Code threads. Other MCP tools still follow your permission mode (prompting in Accept edits and Auto, auto-approving in Full access). |
 | Permissions | **Full access** | BB's shared ACP bridge auto-approves every ACP permission request, including requests to run outside the CLI sandbox. |
 
@@ -205,7 +205,7 @@ BB thread -> Antigravity Provider + host -> BB shared ACP bridge -> ACP proxy ->
                                          \-> Host RPCs (readSwarmBoard, readAuthStateStamp) -> Swarm tab & usage cache
 ```
 
-The ACP proxy runs inside the plugin's host module. It prunes stored instructions only for deleted conversations in the active app data directory. Set `BB_AGY_ACP_PROXY=0` in the host environment (`bb machine env`) to connect directly to `agy acp` for troubleshooting. The proxy provides native system prompts, tip forking, `/compact` failure detection, and busy-prompt retries.
+The ACP proxy runs inside the plugin's host module. It prunes stored instructions only for deleted conversations in the active app data directory. Set `BB_AGY_ACP_PROXY=0` in the host environment (`bb machine env`) to connect directly to `agy acp` for troubleshooting. The proxy provides native system prompts, tip forking, `/compact` failure detection, busy-prompt retries, and one follow-up prompt after a denied permission request so the agent explains what it needed instead of ending the turn silently.
 
 ### Local development checks
 

@@ -7,13 +7,21 @@ permissions:
   contents: read
 jobs:
   checks:
-    name: Typecheck and tests (Node ${{ matrix.node-version }})
-    runs-on: ubuntu-latest
+    name: Typecheck and tests (${{ matrix.os }}, Node ${{ matrix.node-version }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        node-version: ['22', '24']
+        include:
+          - os: ubuntu-latest
+            node-version: '22'
+          - os: ubuntu-latest
+            node-version: '24'
+          - os: macos-latest
+            node-version: '24'
+          - os: windows-latest
+            node-version: '24'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -24,11 +32,26 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run check
       - name: Test with an isolated home
+        shell: bash
         run: |
-          ISO_HOME=$(mktemp -d "$RUNNER_TEMP/antigravity-test-home.XXXXXX")
-          env -u BB_ANTIGRAVITY_TASK_STATE_DIR HOME="$ISO_HOME" USERPROFILE="$ISO_HOME" npm test
-          test ! -e "$ISO_HOME/.bb"
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const { existsSync, mkdtempSync, readdirSync, rmSync } = require("node:fs");
+            const { tmpdir } = require("node:os");
+            const { join } = require("node:path");
+            const iso = mkdtempSync(join(tmpdir(), "antigravity-test-home-"));
+            const env = { ...process.env, HOME: iso, USERPROFILE: iso };
+            delete env.BB_ANTIGRAVITY_TASK_STATE_DIR;
+            const files = readdirSync("tests").filter((name) => name.endsWith(".test.mjs")).sort().map((name) => join("tests", name));
+            try {
+              execFileSync(process.execPath, ["--experimental-strip-types", "--test", ...files], { env, stdio: "inherit" });
+              if (existsSync(join(iso, ".bb"))) throw new Error("Tests created .bb under isolated home");
+            } finally {
+              rmSync(iso, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+            }
+          '
       - name: Check whitespace on committed changes
+        shell: bash
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.event.pull_request.base.sha }}" ]; then
             git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
@@ -37,8 +60,20 @@ jobs:
             git show --check --format="" HEAD
           fi
       - run: npm run check:release
-      - run: npm audit --audit-level=low
       - run: npm pack --dry-run --ignore-scripts
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts
+      - run: npm audit --audit-level=low
   secrets:
     name: Secret scan
     runs-on: ubuntu-latest

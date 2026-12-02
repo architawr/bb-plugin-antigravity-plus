@@ -1,31 +1,10 @@
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, relative, resolve, sep, parse } from "node:path";
 import { BoundedMap, BoundedSet } from "./runtime-primitives.ts";
 
 const MAX_THREADS = 512;
 const MAX_GRANTS_PER_THREAD = 256;
 const MAX_PENDING_REQUESTS = 1024;
-
-const GENERIC_COMMAND_PLACEHOLDERS = new Set([
-  "run_command",
-  "run command",
-  "execute",
-  "command",
-  "shell",
-  "bash",
-  "sh",
-  "zsh",
-]);
-
-const GENERIC_TOOL_PLACEHOLDERS = new Set([
-  "tool",
-  "other",
-  "unknown",
-  "execute",
-  "edit",
-  "read",
-  "write",
-  "acp permission request",
-]);
 
 const SAFE_ENV_EXAMPLE = /^\.env\.(example|sample|template|dist)$/i;
 const SENSITIVE_BASENAME =
@@ -37,30 +16,6 @@ const SYSTEM_PREFIX = /^\/(etc|usr|bin|sbin|lib|lib64|var|boot|sys|proc|dev|opt|
 const BINARY_EXT =
   /\.(png|jpe?g|gif|webp|ico|pdf|zip|tar|gz|tgz|bz2|xz|7z|rar|woff2?|ttf|otf|mp3|mp4|mov|wav|pyc|pyo|so|dylib|dll|exe|wasm|db|sqlite3?|db-wal|db-shm)$/i;
 
-const PROJECT_INTERIOR_SEGMENTS = new Set([
-  "src",
-  "tests",
-  "test",
-  "spec",
-  "docs",
-  "lib",
-  "app",
-  "apps",
-  "packages",
-  "components",
-  "scripts",
-  "skills",
-  "web",
-  "server",
-  "client",
-  "frontend",
-  "backend",
-  "public",
-  "assets",
-  "i18n",
-  "locales",
-]);
-
 function asRecord(value: unknown): Record<string, any> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, any>)
@@ -71,14 +26,11 @@ function toPosixPath(value: string): string {
   return value.replace(/\\/g, "/");
 }
 
-function pathSegments(absolutePath: string): string[] {
-  return toPosixPath(absolutePath).split("/").filter(Boolean);
-}
-
 function isSensitiveWritePath(filePath: string): boolean {
   const posix = toPosixPath(filePath);
   if (!posix || posix.includes("\0")) return true;
-  if (SYSTEM_PREFIX.test(posix)) return true;
+  if (/^(?:[a-z]:\/(?:windows|program files(?: \(x86\))?|programdata)(?:\/|$)|\/\/)/i.test(posix)) return true;
+  if (SYSTEM_PREFIX.test(posix) && !(process.platform === "darwin" && /^\/var\/folders\//.test(posix))) return true;
   if (SENSITIVE_SUFFIX.test(posix) || /\/\.github\/workflows(\/|$)/i.test(posix)) return true;
   if (BINARY_EXT.test(posix)) return true;
   const segments = posix.split("/").filter(Boolean);
@@ -96,200 +48,48 @@ function isSensitiveWritePath(filePath: string): boolean {
   return false;
 }
 
-function resolveWritePath(rawPath: string, workspaceCwd?: string): string | null {
-  const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.includes("\0") || trimmed.startsWith("~")) return null;
-  if (isAbsolute(trimmed)) return resolve(trimmed);
-  if (workspaceCwd && isAbsolute(workspaceCwd)) return resolve(workspaceCwd, trimmed);
-  return null;
-}
-
-function isPathInsideRoot(targetPath: string, rootPath: string): boolean {
-  const rel = relative(rootPath, targetPath);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
-}
-
-function inferSessionWriteRoot(resolvedFile: string, workspaceCwd?: string): { root: string; isDirectory: boolean } {
-  if (workspaceCwd && isAbsolute(workspaceCwd)) {
-    const ws = resolve(workspaceCwd);
-    if (
-      pathSegments(ws).length >= 3 &&
-      !isSensitiveWritePath(`${ws}/probe.ts`) &&
-      isPathInsideRoot(resolvedFile, ws)
-    ) {
-      return { root: ws, isDirectory: true };
+/** Resolve inside the trusted cwd. Decline aliases and ambiguous or missing parents. */
+function writeRoot(raw: string, cwd: string | undefined): string | null {
+  if (!cwd || !isAbsolute(cwd) || !raw || raw !== raw.trim() || raw.includes("\0") ||
+      raw.split(/[\\/]/).includes("..") || raw.startsWith("~")) return null;
+  try {
+    const workspace = realpathSync(cwd);
+    if (workspace === parse(workspace).root) return null;
+    const rel = relative(resolve(cwd), resolve(cwd, raw));
+    if (!rel || rel.startsWith("..") || isAbsolute(rel)) return null;
+    const file = resolve(workspace, rel);
+    if (isSensitiveWritePath(file) || /^(?:\/private)?\/var\//.test(file) &&
+        !(process.platform === "darwin" && /^\/private\/var\/folders\//.test(file))) return null;
+    if (realpathSync(dirname(file)) !== dirname(file)) return null;
+    const info = lstatSync(file, { throwIfNoEntry: false });
+    if (info && (!info.isFile() || info.nlink !== 1)) return null;
+    const parts = rel.split(sep);
+    for (let i = parts.length - 2; i >= 0; i--) {
+      if (/^\.?worktrees$/i.test(parts[i]!)) {
+        if (i + 2 >= parts.length) return null;
+        return resolve(workspace, ...parts.slice(0, i + 2));
+      }
     }
+    return workspace;
+  } catch {
+    return null;
   }
-
-  const posix = toPosixPath(resolvedFile);
-  const segments = posix.split("/").filter(Boolean);
-  const leadingSlash = posix.startsWith("/") ? "/" : "";
-
-  // Pin to explicit worktree root: <repo>/.worktrees/<name> or <repo>/worktrees/<name>.
-  for (let i = 2; i < segments.length - 2; i += 1) {
-    const seg = segments[i]!;
-    if (seg === ".worktrees" || seg === "worktrees") {
-      return { root: resolve(`${leadingSlash}${segments.slice(0, i + 2).join("/")}`), isDirectory: true };
-    }
-  }
-
-  // Pin to project root right before a standard interior directory (src, tests, docs, ...).
-  for (let i = 3; i < segments.length - 1; i += 1) {
-    if (PROJECT_INTERIOR_SEGMENTS.has(segments[i]!.toLowerCase())) {
-      return { root: resolve(`${leadingSlash}${segments.slice(0, i).join("/")}`), isDirectory: true };
-    }
-  }
-
-  // Narrow fallback: immediate parent directory when deep enough, otherwise exact file only.
-  const parent = dirname(resolvedFile);
-  if (parent !== resolvedFile && pathSegments(parent).length >= 4 && !isSensitiveWritePath(`${parent}/probe.ts`)) {
-    return { root: parent, isDirectory: true };
-  }
-  return { root: resolvedFile, isDirectory: false };
-}
-
-type GrantCandidate =
-  | {
-      kind: "file_change";
-      exactFile: string;
-      writeRoot: string;
-      isDirectoryRoot: boolean;
-      sessionGrant: {
-        network: null;
-        fileSystem: { read: string[]; write: string[] };
-      };
-    }
-  | { kind: "command"; key: string }
-  | { kind: "tool_use"; key: string };
-
-interface ThreadGrantState {
-  fileRoots: BoundedSet<string>;
-  exactFiles: BoundedSet<string>;
-  keys: BoundedSet<string>;
 }
 
 interface PendingGrantRequest {
   threadId: string;
-  candidate: GrantCandidate;
+  root: string;
 }
 
 export interface SessionGrantControllerOptions {
   replyToBridge: (line: string) => void;
   getThreadCwd: (threadId: string) => string | undefined;
-  isCommandOrToolSandboxEscape: (payload: unknown, threadId: string) => boolean;
   isBlockedApproval?: (message: unknown) => boolean;
 }
 
 export function createSessionGrantController(options: SessionGrantControllerOptions) {
-  const grantsByThread = new BoundedMap<string, ThreadGrantState>(MAX_THREADS);
+  const grantsByThread = new BoundedMap<string, BoundedSet<string>>(MAX_THREADS);
   const pendingById = new BoundedMap<string | number, PendingGrantRequest>(MAX_PENDING_REQUESTS);
-
-  function getOrCreateGrants(threadId: string): ThreadGrantState {
-    let state = grantsByThread.get(threadId);
-    if (!state) {
-      state = {
-        fileRoots: new BoundedSet<string>(MAX_GRANTS_PER_THREAD),
-        exactFiles: new BoundedSet<string>(MAX_GRANTS_PER_THREAD),
-        keys: new BoundedSet<string>(MAX_GRANTS_PER_THREAD),
-      };
-      grantsByThread.set(threadId, state);
-    } else {
-      grantsByThread.touch(threadId);
-    }
-    return state;
-  }
-
-  function describeCandidate(payload: Record<string, any>, threadId: string): GrantCandidate | null {
-    const subject = asRecord(payload.subject);
-    if (!subject) return null;
-
-    if (subject.kind === "file_change") {
-      if (typeof subject.writeScope !== "string" || subject.writeScope.trim().length === 0) return null;
-      if (subject.sessionGrant !== null && subject.sessionGrant !== undefined) return null;
-      const exactFile = resolveWritePath(subject.writeScope, options.getThreadCwd(threadId));
-      if (!exactFile || isSensitiveWritePath(exactFile)) return null;
-      const inferred = inferSessionWriteRoot(exactFile, options.getThreadCwd(threadId));
-      return {
-        kind: "file_change",
-        exactFile,
-        writeRoot: inferred.root,
-        isDirectoryRoot: inferred.isDirectory,
-        sessionGrant: {
-          network: null,
-          fileSystem: { read: [], write: [inferred.root] },
-        },
-      };
-    }
-
-    if (subject.kind === "command") {
-      if (typeof subject.command !== "string") return null;
-      const command = subject.command.trim();
-      if (command.length === 0 || GENERIC_COMMAND_PLACEHOLDERS.has(command.toLowerCase())) return null;
-      if (subject.sessionGrant !== null && subject.sessionGrant !== undefined) return null;
-      if (options.isCommandOrToolSandboxEscape(payload, threadId)) return null;
-      const cwd = typeof subject.cwd === "string" ? subject.cwd : null;
-      return {
-        kind: "command",
-        key: JSON.stringify({ kind: "command", command, cwd }),
-      };
-    }
-
-    if (subject.kind === "tool_use") {
-      if (typeof subject.tool !== "string") return null;
-      const tool = subject.tool.trim();
-      const title = typeof subject.presentation?.title === "string" ? subject.presentation.title.trim() : "";
-      const identity = !GENERIC_TOOL_PLACEHOLDERS.has(tool.toLowerCase())
-        ? tool
-        : title && !GENERIC_TOOL_PLACEHOLDERS.has(title.toLowerCase())
-          ? title
-          : "";
-      if (identity.length === 0) return null;
-      if (options.isCommandOrToolSandboxEscape(payload, threadId)) return null;
-      return {
-        kind: "tool_use",
-        key: JSON.stringify({ kind: "tool_use", tool: identity }),
-      };
-    }
-
-    return null;
-  }
-
-  function isGranted(threadId: string, candidate: GrantCandidate): boolean {
-    const state = grantsByThread.get(threadId);
-    if (!state) return false;
-    if (candidate.kind === "file_change") {
-      if (isSensitiveWritePath(candidate.exactFile)) return false;
-      if (state.exactFiles.has(candidate.exactFile)) return true;
-      for (const root of state.fileRoots) {
-        if (isPathInsideRoot(candidate.exactFile, root)) return true;
-      }
-      return false;
-    }
-    return state.keys.has(candidate.key);
-  }
-
-  function recordGrant(threadId: string, candidate: GrantCandidate): void {
-    const state = getOrCreateGrants(threadId);
-    if (candidate.kind === "file_change") {
-      if (candidate.isDirectoryRoot) state.fileRoots.add(candidate.writeRoot);
-      else state.exactFiles.add(candidate.exactFile);
-      return;
-    }
-    state.keys.add(candidate.key);
-  }
-
-  function revokeGrant(threadId: string, candidate: GrantCandidate): void {
-    const state = grantsByThread.get(threadId);
-    if (!state) return;
-    if (candidate.kind === "file_change") {
-      state.exactFiles.delete(candidate.exactFile);
-      for (const root of [...state.fileRoots]) {
-        if (isPathInsideRoot(candidate.exactFile, root)) state.fileRoots.delete(root);
-      }
-      return;
-    }
-    state.keys.delete(candidate.key);
-  }
 
   /**
    * Inspects an outbound `interaction/request` from the ACP bridge:
@@ -312,24 +112,21 @@ export function createSessionGrantController(options: SessionGrantControllerOpti
     const decisions = payload.availableDecisions as unknown[];
     if (!decisions.includes("allow_once")) return "unchanged";
 
-    const candidate = describeCandidate(payload, threadId);
-    if (!candidate) return "unchanged";
+    const subject = asRecord(payload.subject);
+    if (subject?.kind !== "file_change" || typeof subject.writeScope !== "string" ||
+        subject.sessionGrant != null || decisions.includes("allow_for_session")) return "unchanged";
+    const root = writeRoot(subject.writeScope, options.getThreadCwd(threadId));
+    if (!root) return "unchanged";
 
-    if (isGranted(threadId, candidate)) {
+    if (grantsByThread.get(threadId)?.has(root)) {
       options.replyToBridge(JSON.stringify({ jsonrpc: "2.0", id, result: { decision: "allow_once", grantedPermissions: null } }));
       return "intercepted";
     }
 
-    // If the underlying provider already offered native allow_for_session, let BB's ACP bridge handle it.
-    if (decisions.includes("allow_for_session")) return "unchanged";
-
-    const allowOnceIdx = decisions.indexOf("allow_once");
-    decisions.splice(allowOnceIdx + 1, 0, "allow_for_session");
-    if (candidate.kind === "file_change") {
-      const subject = asRecord(payload.subject);
-      if (subject) subject.sessionGrant = candidate.sessionGrant;
-    }
-    pendingById.set(id, { threadId, candidate });
+    if (pendingById.size >= MAX_PENDING_REQUESTS || pendingById.has(id)) return "unchanged";
+    decisions.splice(decisions.indexOf("allow_once") + 1, 0, "allow_for_session");
+    subject.sessionGrant = { network: null, fileSystem: { read: [], write: [root] } };
+    pendingById.set(id, { threadId, root });
     return "modified";
   }
 
@@ -350,14 +147,16 @@ export function createSessionGrantController(options: SessionGrantControllerOpti
     const result = asRecord(msg.result);
     if (!result) return null;
     if (result.decision === "allow_for_session") {
-      recordGrant(pending.threadId, pending.candidate);
+      const roots = grantsByThread.get(pending.threadId) ?? new BoundedSet<string>(MAX_GRANTS_PER_THREAD);
+      roots.add(pending.root);
+      grantsByThread.set(pending.threadId, roots);
       return JSON.stringify({
         ...msg,
         result: { decision: "allow_once", grantedPermissions: null },
       });
     }
     if (result.decision === "deny") {
-      revokeGrant(pending.threadId, pending.candidate);
+      grantsByThread.get(pending.threadId)?.delete(pending.root);
     }
     return null;
   }

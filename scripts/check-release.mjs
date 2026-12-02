@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { registerSettingDescriptors, validatePluginProviderDeclaration } from "@get-bb/plugin-sdk/internal/host-policy";
 
@@ -19,17 +19,37 @@ function readUtf8(relPath) {
   return readFileSync(join(ROOT, relPath), "utf8");
 }
 
+function collectRuntimeModules(entryModules, { onCycle } = {}) {
+  const visited = new Set();
+  const activeStack = [];
+  function walk(mod) {
+    if (!mod || !existsSync(join(ROOT, mod))) return;
+    const cycleStart = activeStack.indexOf(mod);
+    if (cycleStart !== -1) {
+      onCycle?.([...activeStack.slice(cycleStart), mod]);
+      return;
+    }
+    if (visited.has(mod)) return;
+    visited.add(mod);
+    activeStack.push(mod);
+    const source = readUtf8(mod);
+    for (const match of source.matchAll(/from\s+["']\.\/([^"']+\.tsx?)["']/g)) {
+      if (match[1]) walk(match[1]);
+    }
+    activeStack.pop();
+  }
+  for (const entryMod of entryModules) walk(entryMod);
+  return [...visited].sort();
+}
+
 const importHome = mkdtempSync(join(tmpdir(), "agy-import-check-"));
 try {
   const env = { ...process.env, HOME: importHome, USERPROFILE: importHome };
   delete env.BB_ANTIGRAVITY_TASK_STATE_DIR;
-  const modules = [
-    "server", "host", "acp-proxy", "background-tasks", "profile-bindings", "usage",
-    "auto-compaction", "quota-limit", "runtime-primitives", "session-grants",
-  ];
+  const runtimeModules = collectRuntimeModules(["server.ts", "host.ts"]).filter(mod => mod.endsWith(".ts"));
   execFileSync(process.execPath, [
     "--experimental-strip-types", "--input-type=module", "-e",
-    `for (const name of ${JSON.stringify(modules)}) await import("./" + name + ".ts");`,
+    `for (const mod of ${JSON.stringify(runtimeModules)}) await import("./" + mod);`,
   ], { cwd: ROOT, env, timeout: 5_000, killSignal: "SIGKILL", stdio: "pipe" });
   if (existsSync(join(importHome, ".bb"))) fail("Importing runtime modules created .bb in the isolated home");
 } catch (error) {
@@ -418,10 +438,19 @@ for (const file of readdirSync(ROOT).filter(name => /\.(?:ts|tsx)$/.test(name)))
 }
 
 // 7. Package tarball hygiene
-const packJson = execFileSync("npm", ["pack", "--dry-run", "--ignore-scripts", "--json"], {
-  cwd: ROOT,
-  encoding: "utf8",
-});
+const npmCliPath = process.env.npm_execpath
+  ?? (process.platform === "win32"
+    ? [join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js")].find(existsSync)
+    : undefined);
+const packJson = npmCliPath
+  ? execFileSync(process.execPath, [npmCliPath, "pack", "--dry-run", "--ignore-scripts", "--json"], {
+      cwd: ROOT,
+      encoding: "utf8",
+    })
+  : execFileSync("npm", ["pack", "--dry-run", "--ignore-scripts", "--json"], {
+      cwd: ROOT,
+      encoding: "utf8",
+    });
 const packInfo = JSON.parse(packJson)[0];
 const packedPaths = new Set((packInfo?.files ?? []).map((f) => f.path));
 
@@ -432,29 +461,15 @@ for (const required of ["LICENSE", "README.md", "PLUGIN_OVERVIEW.md", "SECURITY.
 }
 // Architectural fitness functions: every root .ts module imported by entrypoints must ship in npm pack,
 // and the runtime module graph must stay acyclic.
-const visitedModules = new Set();
-const activeStack = [];
-function walkRuntimeModule(mod) {
-  if (!mod || !existsSync(join(ROOT, mod))) return;
-  const cycleStart = activeStack.indexOf(mod);
-  if (cycleStart !== -1) {
-    fail(`Circular runtime module import detected: ${[...activeStack.slice(cycleStart), mod].join(" -> ")}`);
-    return;
-  }
-  if (visitedModules.has(mod)) return;
-  visitedModules.add(mod);
+const shippedModules = collectRuntimeModules(["server.ts", "host.ts", "app.tsx"], {
+  onCycle(cycle) {
+    fail(`Circular runtime module import detected: ${cycle.join(" -> ")}`);
+  },
+});
+for (const mod of shippedModules) {
   if (!packedPaths.has(mod)) {
     fail(`Imported runtime module "${mod}" is missing from package.json "files" / npm pack output`);
   }
-  activeStack.push(mod);
-  const source = readUtf8(mod);
-  for (const match of source.matchAll(/from\s+["']\.\/([^"']+\.tsx?)["']/g)) {
-    if (match[1]) walkRuntimeModule(match[1]);
-  }
-  activeStack.pop();
-}
-for (const entryMod of ["server.ts", "host.ts", "app.tsx"]) {
-  walkRuntimeModule(entryMod);
 }
 // Security boundary fitness check: pure auth and quota modules must never read file contents,
 // spawn subprocesses, or touch OS keychains.

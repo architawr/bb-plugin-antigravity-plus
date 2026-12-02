@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -51,11 +52,12 @@ function toolUseStep(toolCallId, toolName) {
   };
 }
 
-test('allow_for_session grants worktree file writes, exact commands, and tools while blocking secrets and clearing on thread/stop', { skip: process.platform === 'win32' }, async t => {
+test('allow_for_session grants only worktree file writes while blocking secrets and clearing on thread/stop', { skip: process.platform === 'win32' }, async t => {
   const { root, env } = setupFakeAgy(t, agentFixture);
-  const worktreeA = join(root, 'repo', '.worktrees', 'feature-a');
-  const worktreeB = join(root, 'repo', '.worktrees', 'feature-b');
+  const worktreeA = join(realpathSync(root), 'repo', '.worktrees', 'feature-a');
+  const worktreeB = join(realpathSync(root), 'repo', '.worktrees', 'feature-b');
 
+  for (const dir of [join(worktreeA, 'src'), join(worktreeA, 'tests'), join(worktreeB, 'src')]) mkdirSync(dir, { recursive: true });
   await withHost(env, async ({ call, waitFor, reply, messages }) => {
     const params = sessionParams(root, 'grant-thread');
     const { options } = params;
@@ -137,30 +139,11 @@ test('allow_for_session grants worktree file writes, exact commands, and tools w
     });
     reply(fcOther.id, { decision: 'allow_once', grantedPermissions: null });
 
-    // 7. cmd-1: offers allow_for_session
-    const cmd1 = await waitInteraction('cmd-1');
-    assert.deepEqual(cmd1.params.payload.availableDecisions, ['allow_once', 'allow_for_session', 'deny']);
-    reply(cmd1.id, { decision: 'allow_for_session', grantedPermissions: null });
-
-    // 9. cmd-3 arrives next (cmd-2 was auto-approved)
-    const cmd3 = await waitInteraction('cmd-3');
-    assert.deepEqual(cmd3.params.payload.availableDecisions, ['allow_once', 'allow_for_session', 'deny']);
-    reply(cmd3.id, { decision: 'allow_once', grantedPermissions: null });
-
-    // 10. cmd-escape: BypassSandbox must NOT offer allow_for_session
-    const cmdEscape = await waitInteraction('cmd-escape');
-    assert.deepEqual(cmdEscape.params.payload.availableDecisions, ['allow_once', 'deny']);
-    reply(cmdEscape.id, { decision: 'deny', grantedPermissions: null });
-
-    // 11. tool-1: offers allow_for_session
-    const tool1 = await waitInteraction('tool-1');
-    assert.deepEqual(tool1.params.payload.availableDecisions, ['allow_once', 'allow_for_session', 'deny']);
-    reply(tool1.id, { decision: 'allow_for_session', grantedPermissions: null });
-
-    // 13. tool-3 arrives next (tool-2 was auto-approved)
-    const tool3 = await waitInteraction('tool-3');
-    assert.deepEqual(tool3.params.payload.availableDecisions, ['allow_once', 'allow_for_session', 'deny']);
-    reply(tool3.id, { decision: 'allow_once', grantedPermissions: null });
+    for (const id of ['cmd-1', 'cmd-2', 'cmd-3', 'cmd-escape', 'tool-1', 'tool-2', 'tool-3']) {
+      const request = await waitInteraction(id);
+      assert.deepEqual(request.params.payload.availableDecisions, ['allow_once', 'deny']);
+      reply(request.id, { decision: id === 'cmd-escape' ? 'deny' : 'allow_once', grantedPermissions: null });
+    }
 
     const resultsMsg = await waitFor(m =>
       messages.indexOf(m) >= beforeTurn1 &&
@@ -183,9 +166,11 @@ test('allow_for_session grants worktree file writes, exact commands, and tools w
       'fc-agents',
       'fc-other-wt',
       'cmd-1',
+      'cmd-2',
       'cmd-3',
       'cmd-escape',
       'tool-1',
+      'tool-2',
       'tool-3',
     ]);
 

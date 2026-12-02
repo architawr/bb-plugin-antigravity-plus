@@ -258,6 +258,7 @@ export default async function antigravity(bb: BbPluginApi) {
       reasoningLevels: ["low", "medium", "high", "xhigh", "max"],
     },
     composerActions: ["plan"],
+    completedTurnDisplay: "flat",
     models: { fallback: [], scope: "host" },
     env: {
       passthrough: [
