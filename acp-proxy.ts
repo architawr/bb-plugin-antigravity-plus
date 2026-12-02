@@ -740,6 +740,7 @@ export class AgyAcpProxy {
   private readonly deniedSessions = new Set<string>();
   private readonly queue: string[] = [];
   private blocked = 0;
+  private followUpBlocked = 0;
   private seq = 0;
   private readonly options: AgyAcpProxyOptions;
 
@@ -755,6 +756,10 @@ export class AgyAcpProxy {
       return;
     }
     const message = parse(line);
+    if (this.followUpBlocked > 0 && (!message || (!isResponse(message) && message.method !== "session/cancel"))) {
+      this.queue.push(line);
+      return;
+    }
     if (!message) return this.options.toAgent(line);
     if (isResponse(message)) this.notePermissionReply(message);
     if (message.method === "session/cancel") {
@@ -848,7 +853,10 @@ export class AgyAcpProxy {
       const { message: _preamble, ...params } = message.params;
       return this.options.toClient(JSON.stringify({ ...message, params }));
     }
-    if (message?.method === "session/update" && this.compactions.size > 0) this.recordCompactionText(message);
+    if (message?.method === "session/update") {
+      if (this.compactions.size > 0) this.recordCompactionText(message);
+      if (this.deniedSessions.size > 0) this.clearDenialOnAgentMessage(message);
+    }
     if (message && isResponse(message)) {
       const callback = typeof message.id === "string" ? this.internal.get(message.id) : undefined;
       if (callback) {
@@ -924,6 +932,20 @@ export class AgyAcpProxy {
     if (outcome?.outcome === "selected" && request.rejectOptionIds.has(outcome.optionId)) this.deniedSessions.add(request.sessionId);
   }
 
+  private clearDenialOnAgentMessage(message: Json): void {
+    const sessionId = message.params?.sessionId;
+    const update = message.params?.update;
+    if (
+      typeof sessionId === "string" &&
+      update?.sessionUpdate === "agent_message_chunk" &&
+      update.content?.type === "text" &&
+      typeof update.content.text === "string" &&
+      update.content.text.trim().length > 0
+    ) {
+      this.deniedSessions.delete(sessionId);
+    }
+  }
+
   /**
    * agy ends the turn without a reply once a permission request is denied. Prompt it once more so
    * the turn ends with the agent explaining what it needed, then answer the original prompt.
@@ -932,16 +954,28 @@ export class AgyAcpProxy {
     if (!this.deniedSessions.delete(sessionId)) return false;
     if (response.result?.stopReason !== "end_turn" || this.cancelledSessions.has(sessionId)) return false;
     const id = `${INTERNAL_ID_PREFIX}${++this.seq}`;
+    this.followUpBlocked++;
     this.internal.set(id, followUp => {
-      this.deniedSessions.delete(sessionId);
-      this.options.toClient(JSON.stringify(followUp.error ? response : { ...followUp, id: response.id }));
+      try {
+        this.deniedSessions.delete(sessionId);
+        this.options.toClient(JSON.stringify(followUp.error ? response : { ...followUp, id: response.id }));
+      } finally {
+        this.followUpBlocked = Math.max(0, this.followUpBlocked - 1);
+        this.drain();
+      }
     });
-    this.options.toAgent(JSON.stringify({
-      jsonrpc: "2.0",
-      id,
-      method: "session/prompt",
-      params: { sessionId, prompt: [{ type: "text", text: DENIED_PERMISSION_FOLLOW_UP }] },
-    }));
+    try {
+      this.options.toAgent(JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        method: "session/prompt",
+        params: { sessionId, prompt: [{ type: "text", text: DENIED_PERMISSION_FOLLOW_UP }] },
+      }));
+    } catch (error) {
+      this.internal.delete(id);
+      this.followUpBlocked = Math.max(0, this.followUpBlocked - 1);
+      throw error;
+    }
     return true;
   }
 
@@ -1051,7 +1085,7 @@ export class AgyAcpProxy {
   }
 
   private drain(): void {
-    while (this.blocked === 0 && this.queue.length > 0) {
+    while (this.blocked === 0 && this.followUpBlocked === 0 && this.queue.length > 0) {
       const next = this.queue.shift()!;
       try {
         this.fromClient(next);

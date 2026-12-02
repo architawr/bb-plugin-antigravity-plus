@@ -1657,6 +1657,10 @@ test('prompts agy once to explain a denied permission instead of ending the turn
   const denied = harness();
   openSession(denied);
   denied.proxy.fromClient(prompt(5));
+  denied.proxy.fromAgent(line({
+    method: 'session/update',
+    params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Pushing now.' } } },
+  }));
   denied.proxy.fromAgent(permissionRequest(30, 'run_command'));
   denied.proxy.fromClient(reply(30, 'deny'));
   denied.proxy.fromAgent(line({ id: 5, result: { stopReason: 'end_turn' } }));
@@ -1689,6 +1693,13 @@ test('prompts agy once to explain a denied permission instead of ending the turn
       h.proxy.fromClient(reply(32, 'deny'));
       h.proxy.fromClient(line({ method: 'session/cancel', params: { sessionId: 's1' } }));
     }],
+    ['denied, then agy already replied with text', h => {
+      h.proxy.fromClient(reply(32, 'deny'));
+      h.proxy.fromAgent(line({
+        method: 'session/update',
+        params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Push was denied.' } } },
+      }));
+    }],
   ]) {
     const h = harness();
     openSession(h);
@@ -1700,4 +1711,44 @@ test('prompts agy once to explain a denied permission instead of ending the turn
     assert.deepEqual(h.toAgent, [], `${name}: no follow-up prompt`);
     assert.equal(h.toClient.at(-1).id, 7, `${name}: the turn ends as usual`);
   }
+
+  const whitespaceOnly = harness();
+  openSession(whitespaceOnly);
+  whitespaceOnly.proxy.fromClient(prompt(8));
+  whitespaceOnly.proxy.fromAgent(permissionRequest(34, 'run_command'));
+  whitespaceOnly.proxy.fromClient(reply(34, 'deny'));
+  whitespaceOnly.proxy.fromAgent(line({
+    method: 'session/update',
+    params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '   \n' } } },
+  }));
+  whitespaceOnly.proxy.fromAgent(line({
+    method: 'session/update',
+    params: { sessionId: 's1', update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking' } } },
+  }));
+  whitespaceOnly.toAgent.length = 0;
+  whitespaceOnly.proxy.fromAgent(line({ id: 8, result: { stopReason: 'end_turn' } }));
+  assert.equal(whitespaceOnly.toAgent.length, 1, 'whitespace or thought updates after denial still trigger follow-up');
+  assert.equal(whitespaceOnly.toAgent[0].method, 'session/prompt');
+
+  const steered = harness();
+  openSession(steered);
+  steered.proxy.fromClient(prompt(9));
+  steered.proxy.fromAgent(permissionRequest(35, 'run_command'));
+  steered.proxy.fromClient(reply(35, 'deny'));
+  steered.proxy.fromAgent(line({ id: 9, result: { stopReason: 'end_turn' } }));
+  const steeredFollowUp = steered.toAgent.at(-1);
+  steered.toAgent.length = 0;
+  steered.proxy.fromAgent(permissionRequest(36, 'run_command'));
+  steered.proxy.fromClient(reply(36, 'deny'));
+  steered.proxy.fromClient(line({ method: 'session/cancel', params: { sessionId: 's1' } }));
+  steered.proxy.fromClient(prompt(10));
+  assert.deepEqual(
+    steered.toAgent.map(m => m.method ?? `reply:${m.id}`),
+    ['reply:36', 'session/cancel'],
+    'permission replies and cancel pass through during follow-up while a new prompt waits',
+  );
+  steered.toAgent.length = 0;
+  steered.proxy.fromAgent(line({ id: steeredFollowUp.id, result: { stopReason: 'cancelled' } }));
+  assert.deepEqual(steered.toClient.at(-1), { jsonrpc: '2.0', id: 9, result: { stopReason: 'cancelled' } });
+  assert.deepEqual(steered.toAgent.map(m => ({ id: m.id, method: m.method })), [{ id: 10, method: 'session/prompt' }]);
 });
