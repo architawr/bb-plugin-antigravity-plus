@@ -201,8 +201,8 @@ export function normalizeAntigravityUsageOutput(stdout: string): ProviderUsageRe
 /** Normalizes the `RetrieveUserQuotaSummary` response of the language server inside `agy acp`. */
 export function normalizeLanguageServerQuota(raw: unknown): ProviderUsageResult | null {
   const parsed = languageServerQuotaSchema.safeParse(raw);
-  if (!parsed.success || !parsed.data.response.groups.some(group => group.buckets.some(bucket => !bucket.disabled))) return null;
-  return usageResultFromGroups(parsed.data.response.groups.map(group => ({
+  if (!parsed.success) return null;
+  const result = usageResultFromGroups(parsed.data.response.groups.map(group => ({
     name: group.displayName,
     buckets: group.buckets.map((bucket): AgyBucket => ({
       ...(bucket.bucketId !== undefined ? { id: bucket.bucketId } : {}),
@@ -214,9 +214,10 @@ export function normalizeLanguageServerQuota(raw: unknown): ProviderUsageResult 
       ...(bucket.resetTime !== undefined ? { reset_time: bucket.resetTime } : {}),
     })),
   })));
+  return result.usage.windows.length ? result : null;
 }
 
-function usageResultFromGroups(groups: Array<{ name: string | null; buckets: AgyBucket[] }>): ProviderUsageResult {
+function usageResultFromGroups(groups: Array<{ name: string | null; buckets: AgyBucket[] }>) {
   const windows: Array<{
     label: string;
     usedPercent: number;
@@ -245,7 +246,7 @@ function usageResultFromGroups(groups: Array<{ name: string | null; buckets: Agy
       planLabel: null,
       windows,
     },
-  };
+  } as const;
 }
 
 function isUnauthenticatedFailure(text: string): boolean {
