@@ -47,7 +47,7 @@ jobs:
               execFileSync(process.execPath, ["--experimental-strip-types", "--test", ...files], { env, stdio: "inherit" });
               if (existsSync(join(iso, ".bb"))) throw new Error("Tests created .bb under isolated home");
             } finally {
-              rmSync(iso, { recursive: true, force: true });
+              rmSync(iso, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
             }
           '
       - name: Check whitespace on committed changes
