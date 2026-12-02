@@ -1,10 +1,16 @@
+<!-- Before opening a PR, review CONTRIBUTING.md and AGENTS.md (invariants, isolated tests, and docs sync). -->
+
 ## Change
 
-Describe the problem and resulting behavior.
+Describe the user-visible problem, root cause, and resulting behavior.
+
+## Verification
+
+List the checks you ran (for example `npm run check`, isolated `npm test`, `npm run build`, `npm run check:release`, or `npm run smoke`).
 
 ## Checks
 
-- [ ] Typecheck and tests pass.
-- [ ] Reviewed staged files and diff for credentials, emails, private paths, logs, and session data.
-- [ ] Screenshots use a clean test workspace and contain no private information.
-- [ ] If release contents changed, built and inspected `npm pack --dry-run`.
+- [ ] Scoped to one fix or capability, with no `package.json` version bump.
+- [ ] `npm run check`, isolated `npm test`, and `npm run check:release` pass with a clean diff.
+- [ ] Updated `docs/FEATURES.md` and `docs/REVIEW.md` if behavior, approvals, or subprocesses changed.
+- [ ] Reviewed staged files, diff, and any screenshots for credentials, emails, private paths, logs, and session data.

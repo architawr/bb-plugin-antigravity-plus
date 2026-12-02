@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-antigravity-plus",
-  "version": "0.2.13",
+  "version": "0.2.15",
   "type": "module",
   "license": "MIT",
   "author": "Tim Sherstyuk",
@@ -40,6 +40,7 @@
     "maintenance.ts",
     "swarm-contract.ts",
     "swarm-board.ts",
+    "thread-error-status.ts",
     "acp-proxy.ts",
     "agy-fork.ts",
     "quota-limit.ts",
