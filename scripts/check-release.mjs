@@ -185,6 +185,54 @@ if (!license.includes(pkg.author)) {
   fail(`LICENSE does not include package.json author "${pkg.author}"`);
 }
 
+function parseSemverParts(raw) {
+  const match = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?$/.exec(String(raw ?? "").trim());
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2] ?? 0), Number(match[3] ?? 0)];
+}
+
+function compareSemver(a, b) {
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
+function satisfiesRange(version, range) {
+  const actual = parseSemverParts(version);
+  if (!actual || typeof range !== "string" || !range.trim()) return false;
+  const parts = range.trim().split(/\s+/);
+  for (const part of parts) {
+    const match = /^(>=|<=|>|<|=)?(\d+(?:\.\d+){0,2})$/.exec(part);
+    if (!match) return false;
+    const op = match[1] ?? "=";
+    const bound = parseSemverParts(match[2]);
+    if (!bound) return false;
+    const cmp = compareSemver(actual, bound);
+    if (op === ">=" && cmp < 0) return false;
+    if (op === "<=" && cmp > 0) return false;
+    if (op === ">" && cmp <= 0) return false;
+    if (op === "<" && cmp >= 0) return false;
+    if (op === "=" && cmp !== 0) return false;
+  }
+  return true;
+}
+
+const pinnedSdk = pkg.dependencies?.["@get-bb/plugin-sdk"];
+const sdkEngineRange = pkg.engines?.bbPluginSdk;
+if (typeof pinnedSdk !== "string" || !/^\d+\.\d+\.\d+$/.test(pinnedSdk)) {
+  fail(`package.json dependencies["@get-bb/plugin-sdk"] must be an exact X.Y.Z pin (got "${pinnedSdk}")`);
+} else if (!satisfiesRange(pinnedSdk, sdkEngineRange)) {
+  fail(`Pinned @get-bb/plugin-sdk (${pinnedSdk}) does not satisfy engines.bbPluginSdk ("${sdkEngineRange}")`);
+}
+const installedSdkPkgPath = join(ROOT, "node_modules", "@get-bb", "plugin-sdk", "package.json");
+if (typeof pinnedSdk === "string" && existsSync(installedSdkPkgPath)) {
+  const installedSdk = JSON.parse(readFileSync(installedSdkPkgPath, "utf8")).version;
+  if (installedSdk !== pinnedSdk) {
+    fail(`Installed @get-bb/plugin-sdk (${installedSdk}) !== package.json pin (${pinnedSdk}); run npm install`);
+  }
+}
+
 const iconHash = createHash("sha256").update(readFileSync(join(ROOT, "assets/icon.svg"))).digest("hex").slice(0, 8);
 const expectedIconUrl = `./icons/${entry.id}-${iconHash}.svg`;
 if (entry.icon?.url !== expectedIconUrl) {
@@ -435,6 +483,11 @@ for (const file of readdirSync(ROOT).filter(name => /\.(?:ts|tsx)$/.test(name)))
     new RegExp(`\\b${escaped}\\s*\\.\\s*(?:exec|execSync)\\s*\\(`).test(source),
   );
   if (shell || shellCommand || exec || namespaceCalls) fail(`${file} uses shell-enabled subprocess syntax`);
+  const readlineImport =
+    /\bfrom\s*["'](?:node:)?readline(?:\/promises)?["']|\b(?:import|require)\s*\(\s*["'](?:node:)?readline(?:\/promises)?["']\s*\)/.test(source);
+  if (readlineImport) {
+    fail(`${file} imports node:readline (splits JSON-RPC lines on U+2028/U+2029); use readNewlineLines from runtime-primitives.ts`);
+  }
 }
 
 // 7. Package tarball hygiene

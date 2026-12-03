@@ -21,7 +21,8 @@ resumes, forks, changes accounts, or shuts down.
 ## Code ownership
 
 - `runtime-primitives.ts` owns atomic writes, locks, subprocess environment
-  sanitization, and bounded collections. It imports only Node modules.
+  sanitization, newline-only stream framing (`readNewlineLines`, preserving
+  `U+2028`/`U+2029`), and bounded collections. It imports only Node modules.
 - `host.ts` rejects empty (0-byte) `localImage` attachments before admission,
   admits the original request, enriches options and instructions,
   then stages the launch before forwarding to the SDK. Roll back pending
@@ -30,12 +31,16 @@ resumes, forks, changes accounts, or shuts down.
   `quotaLimits`, then `autoCompactionTracker`. The `ThreadLifecycle` registry
   handles teardown. The SDK pairs worker identity and reset when it opens a
   session, so the staged settings belong to that new worker.
-- `dialect.ts` uses SDK types for items and presentations. Use `detail` and
+- `dialect.ts` uses SDK types for items and presentations, and exposes
+  `systemPromptParams` for direct `session/new` system prompt delivery when
+  `agy` advertises `_meta.antigravity.systemPrompt.append`. Use `detail` and
   `badge` for tool cards. Let the compiler check the dialect without `as any`.
-- `acp-proxy.ts` owns restore, fork, instruction handling, and denied-permission
-  follow-up on the ACP wire. Route proxy-originated requests through `request()`
-  and session teardown through `clearSession()`. `profile-bindings.ts` binds the
-  BB thread and sessions to their local profile.
+- `acp-proxy.ts` owns restore, fork, instruction persistence and refresh
+  (capturing `session/new` `_meta` instructions and falling back to
+  `<system_instructions>` lifting), and denied-permission follow-up on the ACP
+  wire. Route proxy-originated requests through `request()` and session
+  teardown through `clearSession()`. `profile-bindings.ts` binds the BB thread
+  and sessions to their local profile.
 - `thread-error-status.ts` and `app.tsx` keep a quiet persistent `CircleX`
   sidebar row status on visible failed `antigravity-plus` threads after BB
   clears its unread-error icon. Any future fast-failure notification hooks onto
@@ -48,7 +53,8 @@ resumes, forks, changes accounts, or shuts down.
 | Rule | Enforced by | Level |
 | --- | --- | --- |
 | Auth metadata only and no subprocesses in auth or quota modules | Release gate and auth tests | Static and behavioral |
-| Argument-vector subprocesses and sanitized probes | Release gate and host tests | Static and behavioral |
+| Argument-vector subprocesses, sanitized probes, and newline-only framing (no `node:readline`) | Release gate and host/proxy tests | Static and behavioral |
+| Pinned `@get-bb/plugin-sdk` satisfies `engines.bbPluginSdk` | Release gate and `bb plugin types --check .` | Static |
 | Approval and restore policy | Real SDK bridge tests | Protocol |
 | Canonical presentation and host RPC schemas | TypeScript and SDK test fixtures | Type and protocol |
 | No home writes or hanging import handles | Isolated suite (Ubuntu, macOS, Windows) and derived fresh-process release gate | Process |
