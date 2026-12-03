@@ -4,7 +4,7 @@ Antigravity Provider + closes those gaps on your existing `agy` login, with no e
 
 ## What changes for you
 
-- **Stop flying blind on quotas.** See 5h above 7d quotas in BB's Usage dashboard, and let Provider Retry resume turns after a quota reset instead of stopping quietly.
+- **Stop flying blind on quotas.** See 5h above 7d quotas in BB's Usage dashboard, and let Provider Retry resume turns after a quota reset or transient 5xx outage instead of stopping quietly.
 - **Keep long threads and account switches intact.** Refresh BB instructions and skills on every resume and fork, fork threads at the tip (`session/fork` on `agy 1.5.23+`), and auto-reload active workers after `agy acp --login` switches (`bb antigravity-plus reload-auth` works manually).
 - **Use BB's full workflow controls.** Unlock native **Auto** (`agy 1.5.4+`), `/plan`, `ask_question` cards (`agy 1.5.18+`), `max` reasoning, verified `/compact` plus auto-compaction cards, and flat completed turns.
 - **Watch `/swarm` live in BB.** Inspect the plan, worker roster, and board posts in a **Swarm** side-panel tab and composer pill on local and remote hosts.

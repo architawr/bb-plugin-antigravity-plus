@@ -26,7 +26,7 @@
 
 ---
 
-BB `0.51+` includes a built-in Antigravity ACP provider for basic chat, manual `/compact`, and `low` through `xhigh` reasoning, then leaves out the workflow you rely on every day. You fly blind without quota meters or quota-limit retries, instructions stop refreshing after reloads, Auto mode, `/plan`, question cards, and thread forking are unavailable, and `/swarm` prints a dead `alt+s` terminal hint.
+BB `0.51+` includes a built-in Antigravity ACP provider for basic chat, manual `/compact`, and `low` through `xhigh` reasoning, then leaves out the workflow you rely on every day. You fly blind without quota meters or automatic quota and 5xx retries, instructions stop refreshing after reloads, Auto mode, `/plan`, question cards, and thread forking are unavailable, and `/swarm` prints a dead `alt+s` terminal hint.
 
 **Antigravity Provider +** (`antigravity-plus`) closes those gaps on your existing [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli) (`agy`) subscription and login, with no extra API keys or custom ACP JSON. It installs side by side under `antigravity-plus` without touching existing threads and never reads your credentials or keychain. Verified on macOS (`agy 1.5.23`, BB Desktop `0.51.0`), Linux (`agy 1.5.14`), and Windows (`agy 1.5.1+`).
 
@@ -70,7 +70,7 @@ Requires BB `0.50+`, Node.js `22+`, and Antigravity CLI `1.5.0+` (`1.5.4+` for A
 | Capability | Built-in ACP (`0.51+`) | Antigravity Provider + |
 | :--- | :--- | :--- |
 | **Instructions across reloads** | ⚠️ Initial `session/new` snapshot only | ✅ Direct `session/new` prompt plus fresh refresh on resume, fork, and reload |
-| **5h and 7d quota tracking** | ❌ Not shown | ✅ Built into BB's Usage dashboard plus quota-limit retry |
+| **5h and 7d quota tracking** | ❌ Not shown | ✅ Built into BB's Usage dashboard plus quota and 5xx retry |
 | **Thread forking** | ❌ Unavailable | ✅ Fork at latest message (native `session/fork` on `agy 1.5.23+`, SQLite fallback earlier) |
 | **Manual and auto `/compact`** | ⚠️ Manual `/compact` only (no checkpoint check) | ✅ Verified manual `/compact` plus automatic compaction timeline cards |
 | **Per-model reasoning** | ⚠️ Low through `xhigh` | ✅ Full model ladder including `max` where supported |
@@ -89,7 +89,7 @@ Requires BB `0.50+`, Node.js `22+`, and Antigravity CLI `1.5.0+` (`1.5.4+` for A
 - **Instructions that survive reloads and stay current.** Delivers BB instructions directly on `session/new` via Antigravity's native `_meta.antigravity.systemPrompt.append` channel (with automatic prompt-lift fallback on older CLIs) and refreshes current BB instructions and skills on every `thread/resume`, `thread/fork`, and auth reload.
 - **Built-in 5-hour and 7-day quota tracking.** Reports `Gemini` and `Claude/GPT` usage windows and reset times directly in BB's Usage dashboard through `provider/usage` and `provider-usage.v1`.
 - **Switch Google accounts without losing thread history.** After running `/logout` in `agy` and `agy acp --login` with another Google account in the same profile, the host automatically detects the `<appDataDir>/cache/acp-auth-state.json` metadata change (via `stat` only, without reading contents or credentials), invalidates the usage cache, and rebuilds already-loaded `agy acp` workers on their next turn while restoring existing conversations and pinning in-flight turns and steers. Restore failures refuse empty-session fallback. For non-ACP sign-ins or manual reloads, run `bb antigravity-plus reload-auth` (optionally `--host <id-or-name>`, inspect with `bb antigravity-plus status`).
-- **Automatic retry when a quota runs out.** When `agy` ends a turn with its "⚠ … quota reached … Resets in 2h53m16s" notice, the thread fails as a rate limit with that reset time instead of finishing quietly, so BB's Provider Retry queues "Please continue." shortly after the window opens (when the reset is within its `maximumWait`, 6 hours by default).
+- **Automatic retry when a quota runs out or servers return 5xx.** When `agy` ends a turn with its "⚠ … quota reached … Resets in 2h53m16s" notice, the thread fails as a rate limit with that reset time so BB's Provider Retry queues "Please continue." shortly after the window opens (within its `maximumWait`, 6 hours by default). When `agy` ends a turn with a transient `500`, `502`, `503`, or `504` server notice (such as high-traffic `UNAVAILABLE (code 503)`), the thread fails as `Provider unavailable` so Provider Retry retries on its doubling backoff starting at 1-2 minutes (up to 4 retries) without touching quota state.
 
 ### Watch `/swarm` live instead of a dead `alt+s` hint
 
@@ -189,7 +189,7 @@ See [docs/FEATURES.md](docs/FEATURES.md) for the complete capability table.
 | :--- | :--- |
 | `agy` is missing or older than `1.5.0` | Click **Install** or **Update** in BB's provider panel, or run `agy update` on the host. |
 | Sign-in missing or expired | Run `agy acp --login` on the agent host, then retry. |
-| A quota notice did not schedule a retry | Run `bb provider-retry explain <thread-id>`. Provider Retry skips resets beyond its `maximumWait` setting (6 hours by default) and notices without a reset time. |
+| A quota or 5xx notice did not schedule a retry | Run `bb provider-retry explain <thread-id>`. Provider Retry skips quota resets beyond its `maximumWait` setting (6 hours by default), quota notices without a reset time, and threads that already exhausted 4 retries. Non-retryable `4xx` notices finish normally instead of failing into Provider Retry. |
 | Switched accounts via interactive `/login` | Run `bb antigravity-plus reload-auth` (or re-run `agy acp --login`) so loaded workers and usage caches pick up the new account. |
 | `Cannot find module .../plugin-host-artifacts/antigravity-plus/.../host.mjs` after a plugin upgrade | Threads started on `v0.2.11` or earlier (or left idle for over 30 days on an older build) can still point at an artifact directory BB removed on upgrade. Stop and resume the affected thread (`bb thread stop <thread-id>`, then send a message) or restart BB to move it onto the reload-safe `v0.2.12+` bridge. Conversation history stays intact. |
 | Need to isolate proxy behavior | Set `BB_AGY_ACP_PROXY=0` to connect directly to `agy acp` and compare. |
