@@ -5,7 +5,7 @@
 <h1 align="center">Antigravity Provider +</h1>
 
 <p align="center">
-  Use Google Antigravity CLI in BB with built-in 5h and 7d quota tracking, reload-safe instructions, native Auto and <code>/plan</code>, question cards, thread forking, manual <code>/compact</code>, per-model reasoning, and a live <code>/swarm</code> board.
+  Upgrade BB's built-in Antigravity ACP into a full native provider with 5h/7d quotas, Auto and <code>/plan</code>, thread forking, and a live <code>/swarm</code> board.
 </p>
 
 <p align="center">
@@ -26,9 +26,9 @@
 
 ---
 
-**Antigravity Provider +** (`antigravity-plus`) runs on your existing [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli) (`agy`) subscription and login, adding native BB workflow controls and built-in quota tracking beyond a manual ACP setup. No extra API keys or custom ACP JSON required.
+BB `0.51+` includes a built-in Antigravity ACP provider for basic chat, manual `/compact`, and `low` through `xhigh` reasoning, then leaves out the workflow you rely on every day. You fly blind without quota meters or quota-limit retries, instructions stop refreshing after reloads, Auto mode, `/plan`, question cards, and thread forking are unavailable, and `/swarm` prints a dead `alt+s` terminal hint.
 
-Verified on macOS (`agy 1.5.20`, BB Desktop), Linux (`agy 1.5.14`), and Windows (`agy 1.5.1+`). Installs side by side under `antigravity-plus` without touching existing Antigravity threads.
+**Antigravity Provider +** (`antigravity-plus`) closes those gaps on your existing [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli) (`agy`) subscription and login, with no extra API keys or custom ACP JSON. It installs side by side under `antigravity-plus` without touching existing threads and never reads your credentials or keychain. Verified on macOS (`agy 1.5.23`, BB Desktop `0.51.0`), Linux (`agy 1.5.14`), and Windows (`agy 1.5.1+`).
 
 ## Quick install
 
@@ -71,7 +71,7 @@ Requires BB `0.50+`, Node.js `22+`, and Antigravity CLI `1.5.0+` (`1.5.4+` for A
 | :--- | :--- | :--- |
 | **Instructions across reloads** | ⚠️ Initial `session/new` snapshot only | ✅ Direct `session/new` prompt plus fresh refresh on resume, fork, and reload |
 | **5h and 7d quota tracking** | ❌ Not shown | ✅ Built into BB's Usage dashboard plus quota-limit retry |
-| **Thread forking** | ❌ Unavailable | ✅ Fork at latest message (native pass-through when CLI adds it) |
+| **Thread forking** | ❌ Unavailable | ✅ Fork at latest message (native `session/fork` on `agy 1.5.23+`, SQLite fallback earlier) |
 | **Manual and auto `/compact`** | ⚠️ Manual `/compact` only (no checkpoint check) | ✅ Verified manual `/compact` plus automatic compaction timeline cards |
 | **Per-model reasoning** | ⚠️ Low through `xhigh` | ✅ Full model ladder including `max` where supported |
 | **Work modes and questions** | ⚠️ Accept edits and Full only; no `/plan` or question cards | ✅ Native Auto, `/plan` composer action, and `ask_question` cards |
@@ -84,14 +84,14 @@ Requires BB `0.50+`, Node.js `22+`, and Antigravity CLI `1.5.0+` (`1.5.4+` for A
 
 ## What you get
 
-### Reload-safe instructions and built-in quota tracking
+### Stop flying blind on quotas, reloads, and account switches
 
 - **Instructions that survive reloads and stay current.** Delivers BB instructions directly on `session/new` via Antigravity's native `_meta.antigravity.systemPrompt.append` channel (with automatic prompt-lift fallback on older CLIs) and refreshes current BB instructions and skills on every `thread/resume`, `thread/fork`, and auth reload.
 - **Built-in 5-hour and 7-day quota tracking.** Reports `Gemini` and `Claude/GPT` usage windows and reset times directly in BB's Usage dashboard through `provider/usage` and `provider-usage.v1`.
 - **Switch Google accounts without losing thread history.** After running `/logout` in `agy` and `agy acp --login` with another Google account in the same profile, the host automatically detects the `<appDataDir>/cache/acp-auth-state.json` metadata change (via `stat` only, without reading contents or credentials), invalidates the usage cache, and rebuilds already-loaded `agy acp` workers on their next turn while restoring existing conversations and pinning in-flight turns and steers. Restore failures refuse empty-session fallback. For non-ACP sign-ins or manual reloads, run `bb antigravity-plus reload-auth` (optionally `--host <id-or-name>`, inspect with `bb antigravity-plus status`).
 - **Automatic retry when a quota runs out.** When `agy` ends a turn with its "⚠ … quota reached … Resets in 2h53m16s" notice, the thread fails as a rate limit with that reset time instead of finishing quietly, so BB's Provider Retry queues "Please continue." shortly after the window opens (when the reset is within its `maximumWait`, 6 hours by default).
 
-### Live `/swarm` board inside BB
+### Watch `/swarm` live instead of a dead `alt+s` hint
 
 In the terminal CLI, `/swarm` prints a terminal-only `alt+s` hint. Inside BB, Antigravity Provider + renders it natively:
 
@@ -100,12 +100,12 @@ In the terminal CLI, `/swarm` prints a terminal-only `alt+s` hint. Inside BB, An
 - **Readable swarm timeline cards.** Formats `swarm` (`title`, `add`, `kill`, `status`, `models`, `model`), `post_message`, `read_board`, and `swarm_wait` calls clearly.
 - **Works on local and remote hosts.** The host reads `<appData>/brain/<conversationId>/.system_generated/swarm/` from the session's bound profile. Older bindings fall back to the host profile until the session opens or resumes.
 
-### Thread forking and manual plus auto compaction
+### Fork and compact long threads without losing context
 
-- **Tip forking.** Branch any Antigravity thread at its latest message (`fork: "tip"`) via consistent SQLite snapshots (`VACUUM INTO`), UUID rewriting, and `brain/` directory copy, with automatic pass-through if a future CLI release advertises native `session/fork`.
+- **Tip forking.** Branch any Antigravity thread at its latest message (`fork: "tip"`), passing through native `session/fork` automatically on `agy 1.5.23+` and falling back to consistent SQLite snapshots (`VACUUM INTO`), UUID rewriting, and `brain/` directory copy on earlier CLI releases.
 - **Manual and automatic compaction.** Wires BB's Compact action and `bb thread compact` to native `/compact` (`agy 1.5.14+`) with failure detection, and surfaces automatic compactions as **Compacted context** cards in the thread timeline.
 
-### Models, command safety, background tasks, and CLI updates
+### See what commands are doing and manage the CLI in BB
 
 - **Per-model reasoning and host-level model cache.** Discovers live models (`Gemini`, `Claude`, `GPT-OSS`) once per host (`models.scope: "host"`) and exposes each model's reasoning ladder (`low` through `max` where supported).
 - **Readable command cards and sandbox-escape guard.** Shows Antigravity's `toolSummary` as the title and displays command output once, with the exit code. The **Outside of sandbox** badge marks `BypassSandbox` calls. The `acceptEditsApproval` setting can auto-approve routine commands and keep the prompt for sandbox escapes.
@@ -204,7 +204,7 @@ BB thread -> Antigravity Provider + host -> BB shared ACP bridge -> ACP proxy ->
                                          \-> Host RPCs (readSwarmBoard, readAuthStateStamp) -> Swarm tab & usage cache
 ```
 
-The ACP proxy runs inside the plugin's host module. It prunes stored instructions only for deleted conversations in the active app data directory. Set `BB_AGY_ACP_PROXY=0` in the host environment (`bb machine env`) to connect directly to `agy acp` for troubleshooting. The proxy provides native system prompts, tip forking, `/compact` failure detection, busy-prompt retries, and one follow-up prompt after a denied permission request so the agent explains what it needed instead of ending the turn silently.
+On BB `0.51+`, `dialect.ts` sends initial `session/new` system prompts directly over `_meta.antigravity.systemPrompt.append`, and on `agy 1.5.23+` tip forking passes through native `session/fork`. The ACP proxy runs inside the plugin's host module to capture and refresh instructions across resumes and forks, provide prompt-lift and SQLite fork fallbacks on older hosts or CLIs, detect `/compact` failures, retry busy prompts, and send one follow-up prompt after a denied permission request so the agent explains what it needed instead of ending the turn silently. It prunes stored instructions only for deleted conversations in the active app data directory. Set `BB_AGY_ACP_PROXY=0` in the host environment (`bb machine env`) to connect directly to `agy acp` for troubleshooting.
 
 ### Local development checks
 
