@@ -416,8 +416,8 @@ const assistantTextClose = {
 const STREAM_RESET_KINDS = new Set(["turn.boundary", "session.reset", "session.ended"]);
 const STREAM_INTERRUPTING_KINDS = new Set(["input.accepted", "input.provider", "turn.open"]);
 
-// SDK 0.6.157 leaves an open agentMessage stream unclosed when another text
-// channel starts or a steered/new input begins mid-stream.
+// SDK 0.6.216 leaves an open agentMessage stream unclosed when another text
+// channel starts (such as agent_thought_chunk) or a steered/new input begins mid-stream.
 export function closeOpenAssistantStream<Delta extends { kind?: string; channel?: string }>(
   threadId: string,
   deltas: readonly Delta[],

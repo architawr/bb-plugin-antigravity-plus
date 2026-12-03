@@ -1752,3 +1752,162 @@ test('prompts agy once to explain a denied permission instead of ending the turn
   assert.deepEqual(steered.toClient.at(-1), { jsonrpc: '2.0', id: 9, result: { stopReason: 'cancelled' } });
   assert.deepEqual(steered.toAgent.map(m => ({ id: m.id, method: m.method })), [{ id: 10, method: 'session/prompt' }]);
 });
+
+test('AgyAcpProxy captures session/new system prompt instructions for later forks and resumes without a turn-1 resume', () => {
+  const forked = [];
+  const h = forkHarness(source => { forked.push(source); return 'fork-copy-1'; });
+  h.proxy.fromClient(line({
+    id: 1,
+    method: 'session/new',
+    params: {
+      cwd: '/work',
+      mcpServers: [],
+      _meta: { antigravity: { systemPrompt: { append: 'Direct session/new instructions.' } } },
+    },
+  }));
+  h.proxy.fromAgent(line({ id: 1, result: { sessionId: 'direct-1' } }));
+  assert.equal(h.store.get('direct-1'), 'Direct session/new instructions.');
+
+  h.toAgent.length = 0;
+  h.proxy.fromClient(line({
+    id: 2,
+    method: 'session/prompt',
+    params: { sessionId: 'direct-1', prompt: [{ type: 'text', text: 'hello' }] },
+  }));
+  assert.deepEqual(h.toAgent.map(m => m.method), ['session/prompt'], 'direct session/new instructions need no turn-1 resume');
+
+  h.toAgent.length = 0;
+  h.proxy.fromClient(line({
+    id: 3,
+    method: 'session/fork',
+    params: { sessionId: 'direct-1', cwd: '/work', mcpServers: [] },
+  }));
+  assert.deepEqual(forked, ['direct-1']);
+  assert.equal(h.store.get('fork-copy-1'), 'Direct session/new instructions.');
+  assert.deepEqual(h.toAgent[0].params._meta, {
+    antigravity: { systemPrompt: { append: 'Direct session/new instructions.' } },
+  });
+
+  const failedNew = harness();
+  failedNew.proxy.fromClient(line({
+    id: 4,
+    method: 'session/new',
+    params: {
+      cwd: '/work',
+      mcpServers: [],
+      _meta: { antigravity: { systemPrompt: { append: 'Should not persist.' } } },
+    },
+  }));
+  failedNew.proxy.fromAgent(line({ id: 4, error: { code: -32000, message: 'failed' } }));
+  assert.equal(failedNew.store.get('direct-1'), undefined);
+});
+
+test('real host bridge sends instructions on session/new without a turn-1 resume when agy advertises systemPrompt append', { skip: process.platform === 'win32' }, async t => {
+  const recorder = fileURLToPath(new URL('./fake-acp-recorder.mjs', import.meta.url));
+  const fixture = setupFakeAgy(t, recorder);
+  const recordFile = join(fixture.root, 'recorded.jsonl');
+  const env = { ...fixture.env, RECORD_FILE: recordFile, AGY_TEST_SYSTEM_PROMPT_CAPABILITY: '1' };
+
+  await withHost(env, async ({ call, waitFor }) => {
+    const base = sessionParams(fixture.root, 'thr-direct-sysprompt');
+    const started = await call('thread/start', {
+      ...base,
+      options: {
+        ...base.options,
+        instructions: 'Always follow direct system prompt rules.',
+      },
+    });
+    const sessionId = started.result?.providerThreadId;
+    assert.ok(sessionId);
+    const turned = await call('turn/start', {
+      ...base,
+      providerThreadId: sessionId,
+      clientRequestId: 'creq_23456789ad',
+      input: [{ type: 'text', text: 'hello direct' }],
+      options: { ...base.options },
+    });
+    assert.ok(turned.result, JSON.stringify(turned));
+    await waitFor(m => m.method === 'thread/delta' && m.params.deltas.some(d => d.kind === 'turn.boundary' && d.status === 'completed'));
+  });
+
+  const recorded = readFileSync(recordFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.deepEqual(
+    recorded.map(m => m.method),
+    ['initialize', 'session/new', 'session/prompt'],
+    'turn 1 must not trigger a synthetic session/resume when session/new already received _meta.antigravity.systemPrompt.append',
+  );
+  assert.match(recorded[1].params._meta?.antigravity?.systemPrompt?.append ?? '', /Always follow direct system prompt rules\./);
+  assert.deepEqual(recorded[2].params.prompt, [{ type: 'text', text: 'hello direct' }]);
+  const persistedFile = join(fixture.stateDir, 'acp-proxy', 'instructions', '9a6a33d2-0afa-4caa-9e67-30de71f632d5.json');
+  assert.match(readFileSync(persistedFile, 'utf8'), /Always follow direct system prompt rules\./);
+});
+
+test('runAgyAcpProxy preserves Unicode line and paragraph separators (U+2028, U+2029) across stdio in both directions', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-proxy-unicode-'));
+  const agentFile = join(dir, 'unicode-agent.mjs');
+  const receivedFile = join(dir, 'received.jsonl');
+  writeFileSync(agentFile, [
+    'import { appendFileSync } from "node:fs";',
+    'import { StringDecoder } from "node:string_decoder";',
+    'const dec = new StringDecoder("utf8");',
+    'let buf = "";',
+    'const send = obj => process.stdout.write(JSON.stringify(obj) + "\\n");',
+    'process.stdin.on("data", chunk => {',
+    '  buf += dec.write(chunk);',
+    '  let i;',
+    '  while ((i = buf.indexOf("\\n")) !== -1) {',
+    '    const raw = buf.slice(0, i).replace(/\\r$/, "");',
+    '    buf = buf.slice(i + 1);',
+    '    if (!raw) continue;',
+    '    appendFileSync(process.env.RECORD_FILE, raw + "\\n");',
+    '    const m = JSON.parse(raw);',
+    '    if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });',
+    '    else if (m.method === "session/new") send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "u1" } });',
+    '    else if (m.method === "session/prompt") {',
+    '      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "u1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "reply\\u2028mid\\u2029end" } } } });',
+    '      send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });',
+    '    }',
+    '  }',
+    '});',
+  ].join('\n'));
+  const host = fileURLToPath(new URL('../host.ts', import.meta.url));
+  const child = spawn(process.execPath, [host, AGY_ACP_PROXY_FLAG, process.execPath, agentFile], {
+    env: { ...process.env, RECORD_FILE: receivedFile, [AGY_ACP_PROXY_STATE_DIR_ENV]: join(dir, 'state') },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  try {
+    const replies = new Map();
+    const updates = [];
+    let stdoutBuf = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => {
+      stdoutBuf += chunk;
+      let i;
+      while ((i = stdoutBuf.indexOf('\n')) !== -1) {
+        const raw = stdoutBuf.slice(0, i).replace(/\r$/, '');
+        stdoutBuf = stdoutBuf.slice(i + 1);
+        if (!raw) continue;
+        const msg = JSON.parse(raw);
+        if (msg.method === 'session/update') updates.push(msg);
+        else if (msg.id !== undefined) replies.get(msg.id)?.(msg);
+      }
+    });
+    const call = (id, method, params) => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Timed out waiting for response to ${method} (${id})`)), 5000);
+      replies.set(id, msg => { clearTimeout(timer); resolve(msg); });
+      child.stdin.write(line({ id, method, params }) + '\n');
+    });
+    await call(1, 'initialize', { protocolVersion: 1 });
+    await call(2, 'session/new', { cwd: dir, mcpServers: [] });
+    const text = 'line1\u2028line2\u2029line3';
+    const promptReply = await call(3, 'session/prompt', { sessionId: 'u1', prompt: [{ type: 'text', text }] });
+    assert.equal(promptReply.result.stopReason, 'end_turn');
+    assert.equal(updates.length, 1);
+    assert.equal(updates[0].params.update.content.text, 'reply\u2028mid\u2029end');
+    const received = readFileSync(receivedFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(received[2].params.prompt[0].text, text);
+  } finally {
+    child.kill();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

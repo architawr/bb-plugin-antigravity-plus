@@ -382,7 +382,7 @@ export function createAutoCompactionTracker(options?: AutoCompactionTrackerOptio
     if (manual) {
       let addedClose = false;
       if (!manualClose && manual.open && turnBoundary) {
-        // SDK 0.6.157 opens the compaction channel but can finish without an explicit close.
+        // SDK 0.6.216 opens the compaction channel but can finish without an explicit close.
         const { key, item, presentation } = manual.open;
         const status = turnBoundary.status === "completed"
           ? (hasBridgeCompacted ? "completed" : "interrupted")

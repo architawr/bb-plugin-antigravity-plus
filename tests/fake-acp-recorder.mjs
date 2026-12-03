@@ -25,7 +25,13 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (process.env.RECORD_FILE) appendFileSync(process.env.RECORD_FILE, line + '\n');
   const m = JSON.parse(line);
   if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: {
-    protocolVersion: 1, agentCapabilities: { loadSession: true },
+    protocolVersion: 1,
+    agentCapabilities: {
+      loadSession: true,
+      ...(process.env.AGY_TEST_SYSTEM_PROMPT_CAPABILITY === '1'
+        ? { _meta: { antigravity: { systemPrompt: { append: true } } } }
+        : {}),
+    },
     _meta: { electronRunAsNode: process.env.ELECTRON_RUN_AS_NODE ?? null },
   } });
   if (m.method === 'session/new') send({ jsonrpc: '2.0', id: m.id, result: { sessionId } });

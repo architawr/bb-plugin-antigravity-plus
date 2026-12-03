@@ -242,7 +242,7 @@ export default async function antigravity(bb: BbPluginApi) {
       ],
       project: [
         { path: ".agents/skills", ancestors: true },
-        ".agent/skills",
+        { path: ".agent/skills", ancestors: true },
       ],
     },
     experimental_visibility: "always",
