@@ -1,6 +1,6 @@
 # Provider capabilities
 
-Verified against Antigravity CLI 1.5.22 on macOS (BB Desktop 0.51.0), 1.5.14 on Linux, and 1.5.1+ on Windows with BB SDK 0.6.216 (compatible with BB 0.50+ and 0.51+). A terminal CLI feature does not imply that the same feature is exposed through ACP.
+Verified against Antigravity CLI 1.5.23 on macOS (BB Desktop 0.51.0), 1.5.14 on Linux, and 1.5.1+ on Windows with BB SDK 0.6.216 (compatible with BB 0.50+ and 0.51+). A terminal CLI feature does not imply that the same feature is exposed through ACP.
 
 | Feature | Current integration |
 | --- | --- |

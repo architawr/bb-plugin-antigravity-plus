@@ -124,4 +124,13 @@ test('readNewlineLines splits strictly on LF/CRLF, preserves U+2028/U+2029 acros
   detached.end();
   await detachedEnded;
   assert.deepEqual(afterDispose, ['before']);
+
+  const truncated = new PassThrough();
+  const truncatedLines = [];
+  readNewlineLines(truncated, line => truncatedLines.push(line));
+  const truncatedEnded = once(truncated, 'end');
+  truncated.write(Buffer.from([0xe2, 0x80]));
+  truncated.end();
+  await truncatedEnded;
+  assert.deepEqual(truncatedLines, ['\ufffd']);
 });

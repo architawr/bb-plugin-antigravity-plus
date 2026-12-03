@@ -484,7 +484,7 @@ for (const file of readdirSync(ROOT).filter(name => /\.(?:ts|tsx)$/.test(name)))
   );
   if (shell || shellCommand || exec || namespaceCalls) fail(`${file} uses shell-enabled subprocess syntax`);
   const readlineImport =
-    /\bfrom\s*["'](?:node:)?readline(?:\/promises)?["']|\b(?:import|require)\s*\(\s*["'](?:node:)?readline(?:\/promises)?["']\s*\)/.test(source);
+    /(?:\bfrom|\bimport)\s*["'](?:node:)?readline(?:\/promises)?["']|\b(?:import|require)\s*\(\s*["'](?:node:)?readline(?:\/promises)?["']\s*\)/.test(source);
   if (readlineImport) {
     fail(`${file} imports node:readline (splits JSON-RPC lines on U+2028/U+2029); use readNewlineLines from runtime-primitives.ts`);
   }

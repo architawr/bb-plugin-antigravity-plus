@@ -18,4 +18,4 @@ Requires BB 0.50+, Node.js 22+, Antigravity CLI 1.5.0+ (`1.5.4+` Auto, `1.5.14+`
 
 ## Limits
 
-Installs side by side under `antigravity-plus` without touching existing threads. Tip fork only. Mid-thread rewind, message editing, service tiers, and archive or rename sync are unavailable.
+Installs side by side under `antigravity-plus` without touching existing threads. Forks at the latest message only. Mid-thread rewind, message editing, service tiers, and archive or rename sync are unavailable.

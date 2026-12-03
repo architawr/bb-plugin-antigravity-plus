@@ -390,7 +390,7 @@ test('prunes only old instructions for deleted conversations in the current prof
 
 test('passes session/fork through natively when agy itself advertises fork support', () => {
   let proxyForkCalls = 0;
-  const h = harness({ fork: () => { proxyForkCalls++; return 'proxy-copy'; } });
+  const h = forkHarness(() => { proxyForkCalls++; return 'proxy-copy'; });
   h.proxy.fromClient(line({ id: 1, method: 'initialize', params: { protocolVersion: 1 } }));
   h.proxy.fromAgent(line({ id: 1, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: { native: true } } } } }));
   assert.deepEqual(h.toClient[0].result.agentCapabilities.sessionCapabilities.fork, { native: true });
@@ -1800,6 +1800,54 @@ test('AgyAcpProxy captures session/new system prompt instructions for later fork
   }));
   failedNew.proxy.fromAgent(line({ id: 4, error: { code: -32000, message: 'failed' } }));
   assert.equal(failedNew.store.get('direct-1'), undefined);
+});
+
+test('native session/fork captures explicit _meta instructions and carries stored or staged launch instructions', () => {
+  const store = createInstructionStore(undefined);
+  store.set('src-stored', 'Stored source rules.');
+  const toAgent = [];
+  const toClient = [];
+  const proxy = new AgyAcpProxy({
+    toAgent: raw => toAgent.push(JSON.parse(raw)),
+    toClient: raw => toClient.push(JSON.parse(raw)),
+    store,
+    launchInstructions: 'Fresh fork launch rules.',
+    fork: () => { throw new Error('proxy fork should not run when agy advertises native fork'); },
+  });
+
+  proxy.fromClient(line({ id: 1, method: 'initialize', params: { protocolVersion: 1 } }));
+  proxy.fromAgent(line({ id: 1, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } } }));
+  toAgent.length = 0;
+
+  // 1. Staged launchInstructions injects _meta on native session/fork without mutating source store.
+  proxy.fromClient(line({ id: 2, method: 'session/fork', params: { sessionId: 'src-stored', cwd: '/work', mcpServers: [] } }));
+  assert.deepEqual(toAgent[0].params._meta, { antigravity: { systemPrompt: { append: 'Fresh fork launch rules.' } } });
+  proxy.fromAgent(line({ id: 2, result: { sessionId: 'native-fork-fresh' } }));
+  assert.equal(store.get('native-fork-fresh'), 'Fresh fork launch rules.');
+  assert.equal(store.get('src-stored'), 'Stored source rules.');
+
+  // 2. Without staged launchInstructions or explicit _meta, native session/fork carries source store instructions.
+  toAgent.length = 0;
+  proxy.fromClient(line({ id: 3, method: 'session/fork', params: { sessionId: 'src-stored', cwd: '/work', mcpServers: [] } }));
+  assert.deepEqual(toAgent[0].params._meta, { antigravity: { systemPrompt: { append: 'Stored source rules.' } } });
+  proxy.fromAgent(line({ id: 3, result: { sessionId: 'native-fork-inherited' } }));
+  assert.equal(store.get('native-fork-inherited'), 'Stored source rules.');
+
+  // 3. Explicit _meta on native session/fork passes through unchanged and persists under the forked session id.
+  toAgent.length = 0;
+  proxy.fromClient(line({
+    id: 4,
+    method: 'session/fork',
+    params: {
+      sessionId: 'src-stored',
+      cwd: '/work',
+      mcpServers: [],
+      _meta: { antigravity: { systemPrompt: { append: 'Explicit fork rules.' } } },
+    },
+  }));
+  assert.deepEqual(toAgent[0].params._meta, { antigravity: { systemPrompt: { append: 'Explicit fork rules.' } } });
+  proxy.fromAgent(line({ id: 4, result: { sessionId: 'native-fork-explicit' } }));
+  assert.equal(store.get('native-fork-explicit'), 'Explicit fork rules.');
 });
 
 test('real host bridge sends instructions on session/new without a turn-1 resume when agy advertises systemPrompt append', { skip: process.platform === 'win32' }, async t => {

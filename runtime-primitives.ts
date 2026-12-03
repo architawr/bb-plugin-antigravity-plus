@@ -92,8 +92,7 @@ export function readNewlineLines(
   const emit = (raw: string) => {
     onLine(raw.endsWith("\r") ? raw.slice(0, -1) : raw);
   };
-  const onData = (chunk: Buffer | string) => {
-    pending += typeof chunk === "string" ? chunk : decoder.write(chunk);
+  const drainComplete = () => {
     let end = pending.indexOf("\n");
     while (end !== -1) {
       const line = pending.slice(0, end);
@@ -102,8 +101,13 @@ export function readNewlineLines(
       end = pending.indexOf("\n");
     }
   };
+  const onData = (chunk: Buffer | string) => {
+    pending += typeof chunk === "string" ? chunk : decoder.write(chunk);
+    drainComplete();
+  };
   const onEnd = () => {
     pending += decoder.end();
+    drainComplete();
     if (pending.length > 0) {
       const tail = pending;
       pending = "";

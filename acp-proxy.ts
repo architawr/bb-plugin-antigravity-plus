@@ -800,14 +800,24 @@ export class AgyAcpProxy {
             instructions: readSystemPromptAppend(params._meta),
           });
           break;
-        case "session/fork":
+        case "session/fork": {
           if (this.options.fork && !this.nativeFork) return this.forkSession(message, params);
+          const sourceId = typeof params.sessionId === "string" ? params.sessionId : undefined;
+          const explicit = readSystemPromptAppend(params._meta);
+          const fresh = this.takeLaunchInstructions();
+          const instructions = explicit ?? fresh ?? (sourceId ? this.options.store.get(sourceId) : undefined);
           this.newSessionRequests.set(message.id, {
             cwd: params.cwd,
             mcpServers: params.mcpServers,
-            instructions: readSystemPromptAppend(params._meta),
+            instructions,
           });
+          if (explicit === undefined && instructions !== undefined) {
+            return this.options.toAgent(
+              JSON.stringify({ ...message, params: { ...params, _meta: withSystemPrompt(params._meta, instructions) } }),
+            );
+          }
           break;
+        }
         case "session/close":
           if (typeof params.sessionId === "string") this.clearSession(params.sessionId);
           break;
