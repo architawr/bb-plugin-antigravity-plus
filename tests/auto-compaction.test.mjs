@@ -277,3 +277,68 @@ test("handles malformed UUIDs, partial lines, oversized bursts, and failed manua
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("keeps pre-summary contextWindow deltas ahead of injected auto-compaction deltas", t => {
+  const root = mkdtempSync(join(tmpdir(), "agp-autocompact-order-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const transcript = makeTranscriptDir(root);
+  writeFileSync(transcript, "");
+
+  const tracker = createAutoCompactionTracker({ resolveTranscriptPath: () => transcript });
+  t.after(() => tracker.dispose());
+  const send = (...deltas) => JSON.parse(tracker.processStdoutLine(deltaLine("thr_order", deltas))).params.deltas;
+
+  tracker.handleInboundRequest({ method: "thread/start", params: { threadId: "thr_order" } });
+  tracker.processStdoutLine(identityNotificationLine("thr_order", VALID_UUID));
+
+  appendFileSync(
+    transcript,
+    `${JSON.stringify({ step_index: 70, type: "CHECKPOINT", status: "DONE", input_tokens: 9900, cache_read_tokens: 508700, output_tokens: 5300 })}\n`,
+  );
+  const preOnly = send({ kind: "contextWindow", used: 523900, size: 1048576, estimated: false });
+  assert.deepEqual(
+    preOnly.map(d => d.kind),
+    ["contextWindow", "item.open", "item.close", "context.compacted"],
+    "pre-summary contextWindow must precede injected compaction deltas",
+  );
+  assert.equal(preOnly[0].used, 523900, "pre-summary usage stays first");
+  assert.equal(preOnly[1].presentation.detail, "519k tokens -> 5.3k summary", "pre-summary usage does not masquerade as post-compaction usage");
+
+  const nextPost = send({ kind: "contextWindow", used: 42300, size: 1048576, estimated: false });
+  assert.deepEqual(
+    nextPost.map(d => d.kind),
+    ["contextWindow"],
+    "follow-up post-compaction usage does not re-emit the checkpoint",
+  );
+
+  appendFileSync(
+    transcript,
+    `${JSON.stringify({ step_index: 95, type: "CHECKPOINT", status: "DONE", input_tokens: 5000, cache_read_tokens: 510000, output_tokens: 5500 })}\n`,
+  );
+  const preWithBoundary = send(
+    { kind: "contextWindow", used: 520500, size: 1048576, estimated: false },
+    { kind: "turn.boundary", status: "completed" },
+  );
+  assert.deepEqual(
+    preWithBoundary.map(d => d.kind),
+    ["contextWindow", "item.open", "item.close", "context.compacted", "turn.boundary"],
+    "turn.boundary stays after injected compaction deltas while pre-summary usage stays ahead",
+  );
+
+  appendFileSync(
+    transcript,
+    `${JSON.stringify({ step_index: 120, type: "CHECKPOINT", status: "DONE", input_tokens: 6000, cache_read_tokens: 510000, output_tokens: 5200 })}\n`,
+  );
+  const preAndPost = send(
+    { kind: "contextWindow", used: 521200, size: 1048576, estimated: false },
+    { kind: "contextWindow", used: 44000, size: 1048576, estimated: false },
+  );
+  assert.deepEqual(
+    preAndPost.map(d => d.kind),
+    ["contextWindow", "item.open", "item.close", "context.compacted", "contextWindow"],
+    "mixed batch splits pre-summary usage ahead and post-compaction usage after compaction",
+  );
+  assert.equal(preAndPost[0].used, 521200, "pre-summary usage stays ahead in mixed batch");
+  assert.equal(preAndPost[4].used, 44000, "post-compaction usage stays after compaction in mixed batch");
+  assert.equal(preAndPost[1].presentation.detail, "516k -> 44.0k tokens", "mixed batch formats post-compaction drop from post usage");
+});
