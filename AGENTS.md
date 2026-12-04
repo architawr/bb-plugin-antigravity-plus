@@ -41,6 +41,10 @@ resumes, forks, changes accounts, or shuts down.
   wire. Route proxy-originated requests through `request()` and session
   teardown through `clearSession()`. `profile-bindings.ts` binds the BB thread
   and sessions to their local profile.
+- `agy-plugins.ts` owns the `agy` plugin layout (manifest locations, `skills` entries,
+  `config.json` enablement) and answers `resolveNativeRoots` through `host.ts`. Keep
+  the native roots contract out of `swarm-contract.ts`: `app.tsx` bundles it for the
+  browser.
 - `thread-error-status.ts` and `app.tsx` keep a quiet persistent `CircleX`
   sidebar row status on visible failed `antigravity-plus` threads after BB
   clears its unread-error icon. Any future fast-failure notification hooks onto
@@ -69,6 +73,7 @@ resumes, forks, changes accounts, or shuts down.
 | Background tasks, quotas, transient 5xx retries, or compaction | The matching tracker | Tracker tests and outbound order |
 | Provider settings, usage, or installation | `server.ts`, `maintenance.ts`, `usage.ts` | Release parity, host usage caches keyed on `auth-state.ts`, `docs/FEATURES.md`, `docs/REVIEW.md` |
 | Sidebar error status or failure alerts | `thread-error-status.ts`, `app.tsx`, `server.ts` | Error-status tests, `npm run build`, `npm run check:release`, `docs/FEATURES.md` |
+| Native skill roots or `agy` plugin skills | `server.ts`, `agy-plugins.ts`, `host.ts` | `tests/agy-plugins.test.mjs`, `docs/FEATURES.md`, `SECURITY.md` |
 | Package or marketplace metadata | `package.json`, `docs/marketplace-entry.template.json` | Release gate and overview budget |
 
 ## Verification

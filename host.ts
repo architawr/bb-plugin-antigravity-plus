@@ -1,5 +1,5 @@
 import { experimental_acpLaunchSpecSchema, experimental_acpProviderBridge } from "@get-bb/plugin-sdk/provider-bridge/acp";
-import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
+import { experimental_defineHostEntry, experimental_filterResolvedNativeRoots, experimental_nativeRootsHostContract } from "@get-bb/plugin-sdk/host";
 import { threadStartParamsSchema, threadResumeParamsSchema, turnStartParamsSchema } from "@get-bb/plugin-sdk/provider-bridge";
 import { createAutoCompactionTracker } from "./auto-compaction.ts";
 import { createBackgroundTaskTracker, defaultBackgroundTaskStatePath } from "./background-tasks.ts";
@@ -16,7 +16,8 @@ import { createQuotaLimitTracker } from "./quota-limit.ts";
 import { AGY_LOGIN_COMMAND, MINIMUM_SUPPORTED_AGY_VERSION, planAntigravityInstallationRun, readAntigravityHealth, readAntigravityInstallationStatus } from "./maintenance.ts";
 import { ensureStableProxyHostFile, resolveAntigravityCommand, resolveAntigravityLaunchProfile, resolveAntigravityLaunchSpec, resolveAntigravityProfileArgs } from "./cli.ts";
 import { AGY_ACP_PROXY_FLAG, createSessionInstructionsCoordinator, runAgyAcpProxy } from "./acp-proxy.ts";
-import { resolveAgyAppDataDir } from "./agy-fork.ts";
+import { resolveAgyAppDataDir, resolveAgyProfile } from "./agy-fork.ts";
+import { resolveAgyPluginSkillRoots } from "./agy-plugins.ts";
 import { readAgyAuthStateStamp } from "./auth-state.ts";
 import { statSync } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
@@ -770,7 +771,8 @@ export const experimental_providerBridge = {
 };
 
 export default experimental_defineHostEntry({
-  contract: hostContract,
+  // bb core calls resolveNativeRoots; the server client and the app only use hostContract.
+  contract: { ...hostContract, ...experimental_nativeRootsHostContract },
   handlers: {
     readSwarmBoard: ({ providerThreadId }) => readSwarmBoard(providerThreadId, {
       appDataDir: getProfileBindings().getAppDataDir(providerThreadId.trim()),
@@ -778,6 +780,13 @@ export default experimental_defineHostEntry({
     readAuthStateStamp: () => ({
       stamp: readAgyAuthStateStamp(resolveAgyAppDataDir(resolveAntigravityProfileArgs(process.env))) ?? null,
     }),
+    resolveNativeRoots: async ({ cwd }) => {
+      const { geminiDir, appDataDir } = resolveAgyProfile(resolveAntigravityProfileArgs(process.env));
+      const skills = await resolveAgyPluginSkillRoots({ cwd, geminiDir, appDataDir });
+      return experimental_filterResolvedNativeRoots({ skills }, {
+        warn: message => process.stderr.write(`antigravity-plus: ${message}\n`),
+      }).answer;
+    },
   },
 });
 

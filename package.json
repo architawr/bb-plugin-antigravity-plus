@@ -43,6 +43,7 @@
     "thread-error-status.ts",
     "acp-proxy.ts",
     "agy-fork.ts",
+    "agy-plugins.ts",
     "quota-limit.ts",
     "runtime-primitives.ts",
     "dist/*.js",

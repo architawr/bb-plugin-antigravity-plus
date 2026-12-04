@@ -245,6 +245,8 @@ export default async function antigravity(bb: BbPluginApi) {
         { path: ".agent/skills", ancestors: true },
       ],
     },
+    // Installed agy plugins: host-only paths and per-plugin enablement, answered by host.ts.
+    experimental_resolvesNativeRoots: true,
     experimental_visibility: "always",
     maintenance: { health: true, usage: true, installation: true },
     capabilities: {
