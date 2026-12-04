@@ -166,8 +166,10 @@ test('escaping, absolute, missing, and file entries and broken manifests are ski
   const { geminiDir, appDataDir } = profile(root);
   const plugins = join(geminiDir, 'config', 'plugins');
   skill(join(root, 'outside', 'secret'));
+  skill(join(geminiDir, 'config', 'outside', 'secret'));
+  skill(join(plugins, 'odd-sibling'));
   const odd = plugin(join(plugins, 'odd'), {
-    skills: ['../../outside/secret', '../odd-sibling', join(root, 'outside', 'secret'), './missing', './file.md', 42, './ok'],
+    skills: ['../../outside/secret', '../odd-sibling', '..', join(root, 'outside', 'secret'), './missing', './file.md', 42, './ok'],
   });
   write(join(odd, 'file.md'), 'not a directory');
   skill(join(odd, 'ok'));
