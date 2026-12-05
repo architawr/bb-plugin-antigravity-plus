@@ -112,7 +112,7 @@ In the terminal CLI, `/swarm` prints a terminal-only `alt+s` hint. Inside BB, An
 - **Live background banners and BB delegation.** Tracks backgrounded commands, timers, and subagents in BB's background task banner across restarts, with an optional `subagentsDisabled` toggle to delegate via visible BB child threads instead.
 - **User and workspace skills plus workspace MCP servers.** Indexes personal (`.gemini/antigravity-cli/skills`, `.gemini/skills`, `.gemini/config/skills`, `.agents/skills`) and ancestor workspace (`.agents/skills`, `.agent/skills`) skill roots, plus the skills of enabled `agy` plugins (`<geminiDir>/config/plugins`, `<appDataDir>/plugins`, workspace `.agents/plugins` and `.agent/plugins`), in BB's picker while leaving CLI-internal prompts inside `agy`, and forwards workspace `.mcp.json` servers plus expandable image read previews through BB's shared ACP bridge.
 - **Built-in CLI install, update checks, and sign-in health.** Detects missing `agy` or versions below `1.5.0`, verifies sign-in without spending tokens, guides signed-out setups to `agy acp --login`, checks for newer CLI releases in **Settings -> Updates**, and wires BB's **Install** and **Update** (`agy update`) actions.
-- **Isolated sessions and desktop reliability.** Passes `--process-per-session` and strips `ELECTRON_RUN_AS_NODE` from proxy-launched `agy` processes. BB retries prompts when the proxy reports that Antigravity's executor is still busy. The plugin forwards `BB_ANTIGRAVITY_GEMINI_DIR`, `BB_ANTIGRAVITY_APP_DATA_DIR`, `BB_AGY_ACP_PROXY`, and `AGY_CLI_AUTO_COMPACT_OVERRIDE` (`agy 1.5.15+`).
+- **Isolated sessions and desktop reliability.** Passes `--process-per-session` and strips `ELECTRON_RUN_AS_NODE` from proxy-launched `agy` processes. BB retries prompts when the proxy reports that Antigravity's executor is still busy. The plugin forwards `BB_ANTIGRAVITY_GEMINI_DIR`, `BB_ANTIGRAVITY_APP_DATA_DIR`, `BB_AGY_ACP_PROXY`, and `AGY_CLI_AUTO_COMPACT_OVERRIDE` (`agy 1.5.15+`; note that `agy acp` verified through `1.5.24` currently ignores `AGY_CLI_AUTO_COMPACT_OVERRIDE` and compacts at its ~512k default, while interactive `agy` and `agy -p` honor it).
 
 ## Getting started
 
@@ -183,7 +183,7 @@ See [docs/FEATURES.md](docs/FEATURES.md) for the complete capability table.
 - **Interactive `ask_question` cards** require `agy 1.5.18+`. BB shows choices and a free-text field in the thread and returns your answer to Antigravity.
 - **Swarm worker permissions in Accept edits mode.** Workers run inside the thread's active workspace. If a worker tries to read or write files outside the workspace in Accept edits mode, its approval prompt cannot route through the coordinator's ACP channel and will time out after 60 seconds. Keep worker targets inside the workspace or run the thread in Full access mode.
 - **Service tiers and native thread archive or rename sync** are unavailable.
-- **Side-by-side coexistence.** Registers under `antigravity-plus` with its own dialect ID and state directory (`~/.bb/plugin-data/bb-plugin-antigravity-plus`), so it coexists cleanly with BB `0.51+`'s built-in `acp-antigravity` provider and other Antigravity plugins. If you previously enabled another plugin that wrote global `PreToolUse` entries into `~/.gemini/config/hooks.json` (for example `antigravity-pool`), remove those entries so they do not intercept tool calls in `antigravity-plus` threads.
+- **Side-by-side coexistence.** Registers under `antigravity-plus` with its own dialect ID and state directory (`~/.bb/plugin-data/bb-plugin-antigravity-plus`), so it coexists cleanly with BB `0.51+`'s built-in `acp-antigravity` provider and never disables it automatically on install. When both providers are active, a one-time dismissible notice checks your open non-archived `acp-antigravity` threads and offers a one-click option to hide the built-in provider (warning first if open built-in threads would pause replies until re-enabled). You can disable or re-enable built-in Antigravity anytime from **Settings -> Installed plugins -> Antigravity Provider +** (or BB's **Settings -> Providers**). If you previously enabled another plugin that wrote global `PreToolUse` entries into `~/.gemini/config/hooks.json` (for example `antigravity-pool`), remove those entries so they do not intercept tool calls in `antigravity-plus` threads.
 
 | Problem | What to check |
 | :--- | :--- |
@@ -233,3 +233,7 @@ Community fork of [ols-md/bb-plugin-antigravity](https://github.com/ols-md/bb-pl
 
 - `AdzeB` ([PR #27](https://github.com/ols-md/bb-plugin-antigravity/pull/27) profile directory env forwarding, [PR #28](https://github.com/ols-md/bb-plugin-antigravity/pull/28) `xhigh` and `max` reasoning levels)
 - `mturilin` ([Issue #29](https://github.com/ols-md/bb-plugin-antigravity/issues/29) ACP proxy for native system prompts, tip forking, manual compaction, and outdated CLI diagnostics)
+
+Direct `bb-plugin-antigravity-plus` contributions:
+
+- `tengiz-sharafiev` ([PR #13](https://github.com/tymshe/bb-plugin-antigravity-plus/pull/13) resolving enabled `agy` plugin skills as native skill roots)

@@ -27,10 +27,17 @@ resumes, forks, changes accounts, or shuts down.
   admits the original request, enriches options and instructions,
   then stages the launch before forwarding to the SDK. Roll back pending
   admission, auth state, and per-thread policy if forwarding throws.
-- Keep outbound order as `backgroundTasks`, `closeOpenAssistantStream`,
-  `quotaLimits`, then `autoCompactionTracker`. The `ThreadLifecycle` registry
+- Keep outbound order as `profileBindings`, `sessionInstructions`,
+  `recordNativeModes`/`presentModeControlMessage`, then `backgroundTasks`,
+  `closeOpenAssistantStream`, `quotaLimits`, and `autoCompactionTracker`.
+  Running `profileBindings` before `sessionInstructions` ensures a reply
+  rewritten into `STATE_ERROR` or `MISMATCH` does not commit `liveThreads` or
+  drop `releasedThreads` before BB retries. The `ThreadLifecycle` registry
   handles teardown. The SDK pairs worker identity and reset when it opens a
   session, so the staged settings belong to that new worker.
+- `background-tasks.ts` preserves persisted records when a non-`ENOENT` read
+  error occurs on `background-tasks.json` instead of overwriting other hosts'
+  tasks on flush or startup GC.
 - `dialect.ts` uses SDK types for items and presentations, and exposes
   `systemPromptParams` for direct `session/new` system prompt delivery when
   `agy` advertises `_meta.antigravity.systemPrompt.append`. Use `detail` and
@@ -45,6 +52,10 @@ resumes, forks, changes accounts, or shuts down.
   `config.json` enablement) and answers `resolveNativeRoots` through `host.ts`. Keep
   the native roots contract out of `swarm-contract.ts`: `app.tsx` bundles it for the
   browser.
+- `builtin-provider.ts` is browser-safe (no `node:*` imports) and owns the
+  `acp-antigravity` coexistence RPC contract, KV dismissal flag, open
+  non-archived thread count query, and notice visibility predicate. Never call
+  `bb.sdk.providers.setEnabled` automatically on startup.
 - `thread-error-status.ts` and `app.tsx` keep a quiet persistent `CircleX`
   sidebar row status on visible failed `antigravity-plus` threads after BB
   clears its unread-error icon. Any future fast-failure notification hooks onto
@@ -72,7 +83,7 @@ resumes, forks, changes accounts, or shuts down.
 | Tool cards, approvals, or mode | `dialect.ts`, `host.ts`, `subagents.ts` | SDK bridge tests, `docs/FEATURES.md`, `docs/REVIEW.md` |
 | Background tasks, quotas, transient 5xx retries, or compaction | The matching tracker | Tracker tests and outbound order |
 | Provider settings, usage, or installation | `server.ts`, `maintenance.ts`, `usage.ts` | Release parity, host usage caches keyed on `auth-state.ts`, `docs/FEATURES.md`, `docs/REVIEW.md` |
-| Sidebar error status or failure alerts | `thread-error-status.ts`, `app.tsx`, `server.ts` | Error-status tests, `npm run build`, `npm run check:release`, `docs/FEATURES.md` |
+| Sidebar error status, built-in coexistence UI, or failure alerts | `thread-error-status.ts`, `builtin-provider.ts`, `app.tsx`, `server.ts` | Error-status and coexistence tests, `npm run build`, `npm run check:release`, `docs/FEATURES.md`, `SECURITY.md` |
 | Native skill roots or `agy` plugin skills | `server.ts`, `agy-plugins.ts`, `host.ts` | `tests/agy-plugins.test.mjs`, `docs/FEATURES.md`, `SECURITY.md` |
 | Package or marketplace metadata | `package.json`, `docs/marketplace-entry.template.json` | Release gate and overview budget |
 
