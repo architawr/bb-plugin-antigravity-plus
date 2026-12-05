@@ -57,8 +57,8 @@ Requires BB `0.50+`, Node.js `22+`, and Antigravity CLI `1.5.0+` (`1.5.4+` for A
       <br><sub><strong>Live <code>/swarm</code> board and pill</strong></sub>
     </td>
     <td align="center" width="33%">
-      <a href="assets/screenshots/settings.png"><img src="assets/screenshots/settings.png" alt="Plain-English Antigravity Provider + settings in BB"></a>
-      <br><sub><strong>Safety and sandbox settings</strong></sub>
+      <a href="assets/screenshots/settings.png"><img src="assets/screenshots/settings.png" alt="Plain-English Antigravity Provider + settings and built-in coexistence toggle in BB"></a>
+      <br><sub><strong>Safety, sandbox, and coexistence settings</strong></sub>
     </td>
   </tr>
 </table>
