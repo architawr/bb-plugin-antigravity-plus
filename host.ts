@@ -456,10 +456,12 @@ function processBridgeOutputLine(line: string): string[] {
     ? message.params.threadId
     : undefined;
   if (interceptApprovalMessage(message)) return [];
+  // Run profileBindings before sessionInstructions so a reply rewritten into STATE_ERROR
+  // or MISMATCH does not commit liveThreads and drop releasedThreads before BB retries.
+  const profileChanged = getProfileBindings().processStdoutMessage(message);
   getSessionInstructions().processStdoutMessage(message);
   recordNativeModes(message);
   const modesChanged = presentModeControlMessage(message);
-  const profileChanged = getProfileBindings().processStdoutMessage(message);
   const descriptionsChanged = applyThreadCommandDescriptionMessage(message, commandDescriptionsThreads);
   recordSandboxEscapeDeltas(message);
   let tasksChanged = false;
