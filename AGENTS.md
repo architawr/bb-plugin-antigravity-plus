@@ -68,6 +68,7 @@ resumes, forks, changes accounts, or shuts down.
 | Rule | Enforced by | Level |
 | --- | --- | --- |
 | Auth metadata only and no subprocesses in auth or quota modules | Release gate and auth tests | Static and behavioral |
+| Browser-reachable `app.tsx` modules stay free of `node:*` and `/host`; startup never calls `providers.setEnabled` or duplicates RPC methods | Release gate and coexistence tests | Static and runtime |
 | Argument-vector subprocesses, sanitized probes, and newline-only framing (no `node:readline`) | Release gate and host/proxy tests | Static and behavioral |
 | Pinned `@get-bb/plugin-sdk` satisfies `engines.bbPluginSdk` | Release gate and `bb plugin types --check .` | Static |
 | Approval and restore policy | Real SDK bridge tests | Protocol |

@@ -65,12 +65,14 @@ if (failures.length) {
 
 const { default: plugin } = await import("../server.ts");
 
-// 1. Runtime inspection of server.ts settings + provider registration + CLI + env contribution
+// 1. Runtime inspection of server.ts settings + provider registration + CLI + env contribution + RPC contracts
 let definedSettings = {};
 let registeredProvider = null;
 let contributedEnvProviderId = null;
 let contributedEnvResolver = null;
 let registeredCli = null;
+const registeredRpcMethods = new Set();
+let startupCalledSetEnabled = false;
 await plugin({
   settings: {
     define(descriptors) {
@@ -93,7 +95,40 @@ await plugin({
       registeredCli = registration;
     },
   },
+  rpc: {
+    register(contract, handlers) {
+      for (const name of Object.keys(handlers)) {
+        if (!(name in contract)) fail(`server.ts registered RPC handler "${name}" missing from its contract`);
+        if (registeredRpcMethods.has(name)) fail(`server.ts registered duplicate RPC method "${name}"`);
+        registeredRpcMethods.add(name);
+      }
+    },
+    experimental_invalidate() {},
+  },
+  events: {
+    on() {},
+  },
+  sdk: {
+    providers: {
+      async catalog() {
+        return [];
+      },
+      async setEnabled() {
+        startupCalledSetEnabled = true;
+        return [];
+      },
+    },
+  },
 });
+
+if (startupCalledSetEnabled) {
+  fail("server.ts must never call bb.sdk.providers.setEnabled during startup");
+}
+for (const method of ["getBuiltinProviderStatus", "setBuiltinProviderEnabled", "dismissBuiltinProviderNotice"]) {
+  if (!registeredRpcMethods.has(method)) {
+    fail(`server.ts did not register coexistence RPC method "${method}"`);
+  }
+}
 
 if (!registeredProvider) {
   fail("server.ts did not register a provider");
@@ -533,6 +568,25 @@ for (const authMod of ["auth-state.ts", "auth-reload.ts", "quota-limit.ts"]) {
   const forbidden = srcNoComments.match(FORBIDDEN_AUTH_IMPORT_RE) ?? srcNoComments.match(FORBIDDEN_AUTH_CALL_RE);
   if (forbidden) {
     fail(`${authMod} violates zero-credential/no-subprocess boundary (matched "${forbidden[0]}")`);
+  }
+}
+// Browser bundle boundary fitness check: modules reachable from app.tsx must not import
+// Node built-ins or host-only SDK entrypoints, and built dist/app.js must tree-shake server code.
+const appModules = collectRuntimeModules(["app.tsx"]);
+const FORBIDDEN_APP_IMPORT_RE =
+  /from\s+["'](?:node:[^"']+|@get-bb\/plugin-sdk\/host(?:\/[^"']+)?)["']/;
+for (const mod of appModules) {
+  const srcNoComments = stripComments(readUtf8(mod));
+  const forbidden = srcNoComments.match(FORBIDDEN_APP_IMPORT_RE);
+  if (forbidden) {
+    fail(`Browser-reachable module ${mod} violates browser boundary (matched ${forbidden[0]})`);
+  }
+}
+const builtAppPath = join(ROOT, "dist/app.js");
+if (existsSync(builtAppPath)) {
+  const builtApp = readFileSync(builtAppPath, "utf8");
+  if (builtApp.includes("node:") || builtApp.includes("registerBuiltinProviderCoexistence")) {
+    fail("Built dist/app.js leaked Node built-in references or server-only coexistence registration");
   }
 }
 // Host RPC contract fitness check: every method declared in hostContract must be implemented by host.ts.
