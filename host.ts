@@ -343,7 +343,7 @@ function isSandboxEscapeBadge(badge: { label?: unknown } | undefined): boolean {
   return typeof badge?.label === "string" && /outside\s+(?:of\s+)?sandbox/i.test(badge.label);
 }
 
-function isCommandOrToolSandboxEscape(payload: any, threadId?: string): boolean {
+function isSandboxEscapeApproval(payload: any, threadId?: string): boolean {
   const itemId = typeof payload?.subject?.itemId === "string" ? payload.subject.itemId : null;
   if (itemId) {
     if (unscopedSandboxEscapeIds.has(itemId)) return true;
@@ -353,11 +353,6 @@ function isCommandOrToolSandboxEscape(payload: any, threadId?: string): boolean 
   if (/\b(?:outside\s+(?:of\s+)?sandbox|bypass\s*sandbox|sandbox\s+escape)\b/i.test(reason)) return true;
   if (isSandboxEscapeBadge(payload?.subject?.presentation?.badge)) return true;
   if (payload?.subject?.rawInput?.BypassSandbox === true) return true;
-  return false;
-}
-
-function isSandboxEscapeApproval(payload: any, threadId?: string): boolean {
-  if (isCommandOrToolSandboxEscape(payload, threadId)) return true;
   if (
     payload?.subject?.kind === "file_change" &&
     typeof payload.subject.writeScope === "string" &&
@@ -468,7 +463,10 @@ function processBridgeOutputLine(line: string): string[] {
     ? message.params.threadId
     : undefined;
   if (interceptApprovalMessage(message)) return [];
-  const sessionGrantOutcome = sessionGrantController.processOutboundMessage(message);
+  const sessionGrantOutcome = message?.method === "interaction/request" &&
+    isSandboxEscapeApproval(message.params?.payload, message.params?.threadId)
+    ? "unchanged"
+    : sessionGrantController.processOutboundMessage(message);
   if (sessionGrantOutcome === "intercepted") return [];
   const sessionGrantsChanged = sessionGrantOutcome === "modified";
   // Run profileBindings before sessionInstructions so a reply rewritten into STATE_ERROR
