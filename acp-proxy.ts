@@ -63,9 +63,8 @@
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, unlinkSync, utimesSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
-import { createInterface } from "node:readline";
 import { z } from "zod";
-import { atomicWriteFile, BoundedMap, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
+import { atomicWriteFile, BoundedMap, readNewlineLines, sanitizeSubprocessEnv } from "./runtime-primitives.ts";
 import { forkAgyConversation, resolveAgyAppDataDir, type SqliteDatabaseClass } from "./agy-fork.ts";
 import { BB_ANTIGRAVITY_AUTH_STATE_ENV, readAgyAuthStateStamp } from "./auth-state.ts";
 
@@ -696,10 +695,19 @@ export function withSystemPrompt(meta: unknown, instructions: string): Json {
   return { ...base, antigravity: { ...antigravity, systemPrompt: { ...antigravity.systemPrompt, append: instructions } } };
 }
 
+function readSystemPromptAppend(meta: unknown): string | undefined {
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return undefined;
+  const antigravity = (meta as Json).antigravity;
+  if (!antigravity || typeof antigravity !== "object" || Array.isArray(antigravity)) return undefined;
+  const append = antigravity.systemPrompt?.append;
+  return typeof append === "string" && append.trim().length > 0 ? append : undefined;
+}
+
 const isRequest = (m: Json) => typeof m.method === "string" && m.id !== undefined && m.id !== null;
 const isResponse = (m: Json) => m.method === undefined && m.id !== undefined && ("result" in m || "error" in m);
 
 interface SessionContext { cwd: unknown; mcpServers: unknown }
+interface NewSessionContext extends SessionContext { instructions?: string }
 
 function rejectOptionIds(options: unknown): Set<string> {
   const ids = new Set<string>();
@@ -725,7 +733,7 @@ export interface AgyAcpProxyOptions {
 
 export class AgyAcpProxy {
   private readonly sessions = new Map<string, SessionContext>();
-  private readonly newSessionRequests = new Map<unknown, SessionContext>();
+  private readonly newSessionRequests = new Map<unknown, NewSessionContext>();
   private readonly initializeRequests = new Set<unknown>();
   private readonly restoreRequests = new Set<unknown>();
   private readonly cancelledSessions = new Set<string>();
@@ -786,12 +794,30 @@ export class AgyAcpProxy {
             }));
             return;
           }
-          this.newSessionRequests.set(message.id, { cwd: params.cwd, mcpServers: params.mcpServers });
+          this.newSessionRequests.set(message.id, {
+            cwd: params.cwd,
+            mcpServers: params.mcpServers,
+            instructions: readSystemPromptAppend(params._meta),
+          });
           break;
-        case "session/fork":
+        case "session/fork": {
           if (this.options.fork && !this.nativeFork) return this.forkSession(message, params);
-          this.newSessionRequests.set(message.id, { cwd: params.cwd, mcpServers: params.mcpServers });
+          const sourceId = typeof params.sessionId === "string" ? params.sessionId : undefined;
+          const explicit = readSystemPromptAppend(params._meta);
+          const fresh = this.takeLaunchInstructions();
+          const instructions = explicit ?? fresh ?? (sourceId ? this.options.store.get(sourceId) : undefined);
+          this.newSessionRequests.set(message.id, {
+            cwd: params.cwd,
+            mcpServers: params.mcpServers,
+            instructions,
+          });
+          if (explicit === undefined && instructions !== undefined) {
+            return this.options.toAgent(
+              JSON.stringify({ ...message, params: { ...params, _meta: withSystemPrompt(params._meta, instructions) } }),
+            );
+          }
           break;
+        }
         case "session/close":
           if (typeof params.sessionId === "string") this.clearSession(params.sessionId);
           break;
@@ -911,7 +937,10 @@ export class AgyAcpProxy {
       if (context) {
         this.newSessionRequests.delete(message.id);
         const sessionId = message.result?.sessionId;
-        if (typeof sessionId === "string") this.sessions.set(sessionId, context);
+        if (typeof sessionId === "string") {
+          this.sessions.set(sessionId, { cwd: context.cwd, mcpServers: context.mcpServers });
+          if (context.instructions !== undefined) this.options.store.set(sessionId, context.instructions);
+        }
       }
     }
     this.options.toClient(line);
@@ -1328,8 +1357,8 @@ export async function runAgyAcpProxy(argv: string[]): Promise<void> {
     toClient,
     log,
   });
-  createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", line => handlers.onClientLine(line));
-  createInterface({ input: child.stdout, crlfDelay: Infinity }).on("line", line => {
+  readNewlineLines(process.stdin, line => handlers.onClientLine(line));
+  readNewlineLines(child.stdout, line => {
     if (!answered) {
       answered = true;
       releaseStderr();

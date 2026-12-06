@@ -82,7 +82,8 @@ function clampUsedPercent(remainingFraction: number): number {
 function normalizeResetIso(resetTime: string | null | undefined): string | null {
   if (!resetTime) return null;
   const parsed = new Date(resetTime);
-  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+  const ms = parsed.getTime();
+  return Number.isNaN(ms) || ms <= 0 ? null : parsed.toISOString();
 }
 
 function collapseWhitespace(text: string): string {

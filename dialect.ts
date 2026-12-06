@@ -1186,6 +1186,15 @@ export function classifyToolCall(event: AcpToolUpdateEvent): AcpDialectToolClass
   }
 }
 
+function supportsAntigravitySystemPromptAppend(meta: unknown): boolean {
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return false;
+  const antigravity = (meta as Record<string, unknown>).antigravity;
+  if (!antigravity || typeof antigravity !== "object" || Array.isArray(antigravity)) return false;
+  const systemPrompt = (antigravity as Record<string, unknown>).systemPrompt;
+  if (!systemPrompt || typeof systemPrompt !== "object" || Array.isArray(systemPrompt)) return false;
+  return (systemPrompt as Record<string, unknown>).append === true;
+}
+
 // Dialect registration
 export const antigravityAcpDialect: AcpDialect = {
   id: ANTIGRAVITY_ACP_DIALECT_ID,
@@ -1201,6 +1210,11 @@ export const antigravityAcpDialect: AcpDialect = {
   },
   normalizeCommandEvent,
   commandResult,
+  systemPromptParams(instructions, capabilities) {
+    return supportsAntigravitySystemPromptAppend(capabilities?.meta)
+      ? { _meta: { antigravity: { systemPrompt: { append: instructions } } } }
+      : undefined;
+  },
 };
 
 let dialectRegistered = false;

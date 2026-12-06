@@ -137,6 +137,23 @@ function parseCheckpointLine(line: string): AutoCompactionCheckpoint | null {
   };
 }
 
+function validUsedTokens(delta: Record<string, unknown> | null | undefined): number | null {
+  return delta?.kind === "contextWindow" &&
+    typeof delta.used === "number" &&
+    Number.isFinite(delta.used) &&
+    delta.used >= 0
+    ? delta.used
+    : null;
+}
+
+function isPreCompactionContextWindow(
+  delta: Record<string, unknown> | null | undefined,
+  beforeTokens: number | null,
+): boolean {
+  const used = validUsedTokens(delta);
+  return beforeTokens !== null && used !== null && used >= beforeTokens;
+}
+
 function buildAutoCompactionDeltas(
   checkpoint: AutoCompactionCheckpoint,
   postUsedTokens: number | null,
@@ -367,9 +384,8 @@ export function createAutoCompactionTracker(options?: AutoCompactionTrackerOptio
         hasBridgeCompacted = true;
       } else if (delta.kind === "contextWindow") {
         hasTriggerDelta = true;
-        if (typeof delta.used === "number" && Number.isFinite(delta.used) && delta.used >= 0) {
-          postUsedTokens = delta.used;
-        }
+        const used = validUsedTokens(delta);
+        if (used !== null) postUsedTokens = used;
       } else if (delta.kind === "turn.boundary") {
         hasTriggerDelta = true;
         turnBoundary = delta;
@@ -382,7 +398,7 @@ export function createAutoCompactionTracker(options?: AutoCompactionTrackerOptio
     if (manual) {
       let addedClose = false;
       if (!manualClose && manual.open && turnBoundary) {
-        // SDK 0.6.157 opens the compaction channel but can finish without an explicit close.
+        // SDK 0.6.216 opens the compaction channel but can finish without an explicit close.
         const { key, item, presentation } = manual.open;
         const status = turnBoundary.status === "completed"
           ? (hasBridgeCompacted ? "completed" : "interrupted")
@@ -424,8 +440,25 @@ export function createAutoCompactionTracker(options?: AutoCompactionTrackerOptio
     const checkpoints = scanNewCheckpoints(state);
     if (checkpoints.length === 0) return false;
 
-    const injected = checkpoints.flatMap(cp => buildAutoCompactionDeltas(cp, postUsedTokens));
-    params.deltas = [...injected, ...deltas];
+    // agy can emit the CHECKPOINT step's own pre-summary usage_update right when the
+    // checkpoint lands; keep those deltas ahead of context.compacted so post-compaction
+    // readers never mistake pre-summary usage for fresh post-compaction context.
+    const latestBeforeTokens = checkpoints.at(-1)?.beforeTokens ?? null;
+    const preCompactionDeltas: Record<string, any>[] = [];
+    const postCompactionDeltas: Record<string, any>[] = [];
+    let postCompactionUsedTokens: number | null = null;
+    for (const delta of deltas) {
+      if (isPreCompactionContextWindow(delta, latestBeforeTokens)) {
+        preCompactionDeltas.push(delta);
+      } else {
+        postCompactionDeltas.push(delta);
+        const used = validUsedTokens(delta);
+        if (used !== null) postCompactionUsedTokens = used;
+      }
+    }
+
+    const injected = checkpoints.flatMap(cp => buildAutoCompactionDeltas(cp, postCompactionUsedTokens));
+    params.deltas = [...preCompactionDeltas, ...injected, ...postCompactionDeltas];
     return true;
   }
 
