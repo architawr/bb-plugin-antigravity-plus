@@ -1,4 +1,9 @@
-import type { DeltaItemShape, DeltaPresentation } from "@get-bb/plugin-sdk/provider-bridge";
+import {
+  experimental_planStepsPresentation,
+  type DeltaItemShape,
+  type DeltaPresentation,
+  type ThreadEventPlanStep,
+} from "@get-bb/plugin-sdk/provider-bridge";
 import { BoundedMap } from "./runtime-primitives.ts";
 import {
   experimental_registerAcpDialect,
@@ -42,6 +47,12 @@ export type AcpDialectToolClassification =
       detail?: string | null;
       presentation: DialectPresentation;
       item: DeltaItemShape;
+    }
+  | {
+      kind: "plan_steps";
+      steps: ThreadEventPlanStep[];
+      presentation: DialectPresentation;
+      item: DeltaItemShape;
     };
 
 export const ANTIGRAVITY_ACP_DIALECT_ID = "antigravity-plus";
@@ -82,8 +93,11 @@ export const CANONICAL_ANTIGRAVITY_TOOLS: ReadonlySet<string> = new Set([
   // Background tasks & scheduling
   "manage_task",
   "schedule",
-  // User interaction
+  // User interaction & planning
   "ask_question",
+  "update_steps",
+  "enter_plan_mode",
+  "exit_plan_mode",
 ]);
 
 export function applyThreadCommandDescriptionMessage(
@@ -194,6 +208,49 @@ function notifyToolUpdate(event: AcpToolUpdateEvent): void {
   }
 }
 
+function mapAntigravityPlanStepStatus(raw: unknown): ThreadEventPlanStep["status"] | undefined {
+  if (typeof raw !== "string") return undefined;
+  switch (raw.trim().toLowerCase()) {
+    case "in_progress":
+    case "active":
+      return "active";
+    case "done":
+    case "completed":
+    case "skipped":
+      return "completed";
+    case "failed":
+      return "failed";
+    case "pending":
+      return "pending";
+    default:
+      return undefined;
+  }
+}
+
+export function parseAntigravityPlanSteps(rawSteps: unknown): ThreadEventPlanStep[] {
+  let source = rawSteps;
+  if (typeof source === "string") {
+    try {
+      source = JSON.parse(source);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(source)) return [];
+
+  const steps: ThreadEventPlanStep[] = [];
+  for (const entry of source) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const obj = entry as Record<string, unknown>;
+    const rawTitle = typeof obj.title === "string" ? obj.title : typeof obj.step === "string" ? obj.step : "";
+    const step = rawTitle.trim();
+    if (!step) continue;
+    const status = mapAntigravityPlanStepStatus(obj.status);
+    steps.push(status === undefined ? { step } : { step, status });
+  }
+  return steps;
+}
+
 // Tool name inference
 function normalizeToolCandidate(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
@@ -301,6 +358,14 @@ export function inferAntigravityToolName(event: { name?: string; title?: string;
     // Has questions (array) -> "ask_question"
     if (Array.isArray(rawInput.questions)) {
       return "ask_question";
+    }
+
+    // Has steps array where every entry carries a valid { title/step, status } shape -> "update_steps"
+    if (rawInput.steps !== undefined) {
+      const parsedSteps = parseAntigravityPlanSteps(rawInput.steps);
+      if (parsedSteps.length > 0 && parsedSteps.every((step) => step.status !== undefined)) {
+        return "update_steps";
+      }
     }
 
     // Has Path and (Target or Replacement) -> "edit_file"
@@ -1176,6 +1241,82 @@ export function classifyToolCall(event: AcpToolUpdateEvent): AcpDialectToolClass
         item: {
           type: "tool",
           tool: "swarm_wait",
+          args: event.rawInput,
+        },
+      };
+    }
+
+    case "update_steps": {
+      const steps = parseAntigravityPlanSteps(rawInput.steps);
+      return {
+        kind: "plan_steps",
+        steps,
+        presentation: experimental_planStepsPresentation(steps),
+        item: {
+          type: "planSteps",
+          steps,
+        },
+      };
+    }
+
+    case "enter_plan_mode": {
+      const reason =
+        typeof rawInput.reason === "string" && rawInput.reason.trim()
+          ? rawInput.reason.trim()
+          : undefined;
+      const firstLine = reason ? reason.split(/\r?\n/, 1)[0]?.trim() : undefined;
+      const cardTitle = firstLine
+        ? firstLine.length > 88
+          ? `${firstLine.slice(0, 85)}...`
+          : firstLine
+        : "Enter plan mode";
+      const presentation: DialectPresentation = {
+        label: { pending: "Entering plan mode", completed: "Entered plan mode" },
+        icon: { glyph: "Workflow" },
+        title: cardTitle,
+        ...(reason && reason !== cardTitle ? { detail: truncatePresentationDetail(reason) } : {}),
+      };
+      return {
+        kind: "tool_use",
+        tool: "enter_plan_mode",
+        detail: reason ? truncatePresentationDetail(reason) : null,
+        presentation,
+        item: {
+          type: "tool",
+          tool: "enter_plan_mode",
+          args: event.rawInput,
+        },
+      };
+    }
+
+    case "exit_plan_mode": {
+      const plan =
+        typeof rawInput.plan === "string" && rawInput.plan.trim() ? rawInput.plan.trim() : undefined;
+      const firstLine = plan
+        ? plan
+            .split(/\r?\n/)
+            .map((line) => line.replace(/^#+\s*/, "").trim())
+            .find((line) => line.length > 0 && !/^[-=]{3,}$/.test(line))
+        : undefined;
+      const cardTitle = firstLine
+        ? firstLine.length > 88
+          ? `${firstLine.slice(0, 85)}...`
+          : firstLine
+        : "Present plan";
+      const presentation: DialectPresentation = {
+        label: { pending: "Finalizing plan", completed: "Presented plan" },
+        icon: { glyph: "FileText" },
+        title: cardTitle,
+        ...(plan && plan !== cardTitle ? { detail: truncatePresentationDetail(plan) } : {}),
+      };
+      return {
+        kind: "tool_use",
+        tool: "exit_plan_mode",
+        detail: firstLine ?? null,
+        presentation,
+        item: {
+          type: "tool",
+          tool: "exit_plan_mode",
           args: event.rawInput,
         },
       };
