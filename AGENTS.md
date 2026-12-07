@@ -38,10 +38,18 @@ resumes, forks, changes accounts, or shuts down.
 - `background-tasks.ts` preserves persisted records when a non-`ENOENT` read
   error occurs on `background-tasks.json` instead of overwriting other hosts'
   tasks on flush or startup GC.
-- `dialect.ts` uses SDK types for items and presentations, and exposes
+- `dialect.ts` uses SDK types for items and presentations, exposes
   `systemPromptParams` for direct `session/new` system prompt delivery when
-  `agy` advertises `_meta.antigravity.systemPrompt.append`. Use `detail` and
-  `badge` for tool cards. Let the compiler check the dialect without `as any`.
+  `agy` advertises `_meta.antigravity.systemPrompt.append`, classifies
+  `update_steps` directly into BB's native suppressed `planSteps` item shape
+  (`experimental_planStepsPresentation`), and formats `enter_plan_mode` and
+  `exit_plan_mode` cards. Use `detail` and `badge` for tool cards. Let the
+  compiler check `dialect.ts`, `builtin-provider.ts`, and `auto-compaction.ts`
+  without `as any`.
+- `auto-compaction.ts` owns the single incremental `transcript.jsonl` reader,
+  emitting both automatic compaction cards (`CHECKPOINT`) and BB native `usage`
+  deltas (`PLANNER_RESPONSE` with `status: "DONE"`, summed with SDK
+  `addTokenUsage` and reset on `session.reset`) without double-reading the file.
 - `acp-proxy.ts` owns restore, fork, instruction persistence and refresh
   (capturing `session/new` `_meta` instructions and falling back to
   `<system_instructions>` lifting), and denied-permission follow-up on the ACP
@@ -72,7 +80,7 @@ resumes, forks, changes accounts, or shuts down.
 | Argument-vector subprocesses, sanitized probes, and newline-only framing (no `node:readline`) | Release gate and host/proxy tests | Static and behavioral |
 | Pinned `@get-bb/plugin-sdk` satisfies `engines.bbPluginSdk` | Release gate and `bb plugin types --check .` | Static |
 | Approval and restore policy | Real SDK bridge tests | Protocol |
-| Canonical presentation and host RPC schemas | TypeScript and SDK test fixtures | Type and protocol |
+| Canonical presentation, host RPC schemas, and no `as any` in `dialect.ts`/`builtin-provider.ts`/`auto-compaction.ts` | TypeScript, release gate, and SDK schema tests | Type, static, and protocol |
 | No home writes or hanging import handles | Isolated suite (Ubuntu, macOS, Windows) and derived fresh-process release gate | Process |
 | Runtime sources ship and build outputs stay out of Git | Release gate | Packaging |
 
