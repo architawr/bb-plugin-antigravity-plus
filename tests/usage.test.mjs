@@ -577,9 +577,10 @@ test('falls back to agy acp when print mode rejects the account as ineligible', 
   const result = await readAntigravityProviderUsage({
     resolveCommand: () => '/usr/bin/agy',
     execFile: async () => { throw ineligiblePrintModeError(); },
-    readViaAcp: async ({ command }) => {
+    readViaAcp: async ({ command, timeoutMs }) => {
       acpCalls += 1;
       assert.equal(command, '/usr/bin/agy');
+      assert.ok(timeoutMs > 0 && timeoutMs <= 25_000);
       return normalizeLanguageServerQuota(SAMPLE_LANGUAGE_SERVER_QUOTA);
     },
   });
