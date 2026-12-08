@@ -10,6 +10,8 @@ import { join } from "node:path";
 import { resolveAntigravityCommand, resolveAntigravityProfileArgs } from "./cli.ts";
 
 const USAGE_TIMEOUT_MS = 15_000;
+const USAGE_TOTAL_BUDGET_MS = 25_000;
+const ACP_QUOTA_MIN_BUDGET_MS = 3_000;
 const ACP_QUOTA_TIMEOUT_MS = 30_000;
 const ACP_QUOTA_KILL_GRACE_MS = 2_000;
 const ACP_QUOTA_LOG_POLL_MS = 200;
@@ -419,6 +421,8 @@ export async function readAntigravityProviderUsage(options?: {
   resolveCommand?: (command: string, opts?: { cwd?: string; env?: NodeJS.ProcessEnv }) => string | null;
   readViaAcp?: (options: AcpQuotaReaderOptions) => Promise<ProviderUsageResult | null>;
 }): Promise<ProviderUsageResult> {
+  const deadline = Date.now() + USAGE_TOTAL_BUDGET_MS;
+  const remaining = () => Math.max(0, deadline - Date.now());
   const command = options?.command ?? "agy";
   const cwd = options?.cwd ?? process.cwd();
   const env = sanitizeSubprocessEnv(options?.env);
@@ -442,12 +446,15 @@ export async function readAntigravityProviderUsage(options?: {
     return { supported: true, usage: { status: "not_installed" } };
   }
 
-  const { result, diagnostics, retryable } = await readUsageViaPrintMode(resolvedCommand, cwd, env, options?.execFile);
+  const { result, diagnostics, retryable } = await readUsageViaPrintMode(resolvedCommand, cwd, env, options?.execFile, Math.min(USAGE_TIMEOUT_MS, Math.max(1, remaining())));
   if (!retryable) return result;
 
   // Print mode can fail (for example on its eligibility check) while ACP sessions keep working.
   const readViaAcp = options?.readViaAcp ?? readAntigravityUsageViaAcp;
-  const fallback = await readViaAcp({ command: resolvedCommand, cwd, env }).catch(() => null);
+  const budget = remaining();
+  const fallback = budget >= ACP_QUOTA_MIN_BUDGET_MS
+    ? await readViaAcp({ command: resolvedCommand, cwd, env, timeoutMs: budget }).catch(() => null)
+    : null;
   if ((fallback?.usage as { status?: string } | undefined)?.status === "ok") return fallback as ProviderUsageResult;
   if (isIneligibleFailure(diagnostics)) return ineligibleResult();
   return result;
@@ -458,6 +465,7 @@ async function readUsageViaPrintMode(
   cwd: string,
   env: NodeJS.ProcessEnv,
   execFileOverride?: (...args: Parameters<typeof experimental_execHostFile>) => Promise<Awaited<ReturnType<typeof experimental_execHostFile>>>,
+  timeoutMs = USAGE_TIMEOUT_MS,
 ): Promise<{ result: ProviderUsageResult; diagnostics: string; retryable: boolean }> {
   const execFile = execFileOverride ?? experimental_execHostFile;
   const final = (result: ProviderUsageResult, diagnostics = "") => ({ result, diagnostics, retryable: false });
@@ -483,7 +491,7 @@ async function readUsageViaPrintMode(
       {
         cwd,
         env,
-        timeout: USAGE_TIMEOUT_MS,
+        timeout: timeoutMs,
         maxBuffer: 1024 * 1024,
       },
     );
