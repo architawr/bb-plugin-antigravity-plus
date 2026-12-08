@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-antigravity-plus",
-  "version": "0.2.19",
+  "version": "0.2.20",
   "type": "module",
   "license": "MIT",
   "author": "Tim Sherstyuk",
@@ -84,6 +84,7 @@
     ],
     "screenshots": [
       "./assets/screenshots/thread-workflow.png",
+      "./assets/screenshots/live-checklist.png",
       "./assets/screenshots/usage.png",
       "./assets/screenshots/swarm-board.png",
       "./assets/screenshots/settings.png"

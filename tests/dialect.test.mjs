@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  deltaItemShapeSchema,
+  deltaPresentationSchema,
+} from '@get-bb/plugin-sdk/provider-bridge';
+import {
   ANTIGRAVITY_ACP_DIALECT_ID,
   CANONICAL_ANTIGRAVITY_TOOLS,
   antigravityAcpDialect,
@@ -963,4 +967,153 @@ test('only safe integers are accepted as command exit codes', () => {
   assert.equal(structuredCommandExitCode({ exit_code: '9007199254740993' }), null);
   assert.equal(structuredCommandExitCode({ exit_code: '-1' }), -1);
   assert.equal(parseAntigravityCommandOutput('Command exited with code 9007199254740993').exitCode, null);
+});
+
+test('update_steps classifies into native BB planSteps with suppressed timeline presentation', () => {
+  const fullEvent = {
+    toolCallId: 'plan_1',
+    sessionUpdate: 'tool_call',
+    title: 'update_steps',
+    rawInput: {
+      steps: [
+        { title: 'Ground in schemas', status: 'done' },
+        { title: 'Write failing tests', status: 'in_progress' },
+        { title: 'Optional cleanup', status: 'skipped' },
+        { title: 'Broken step', status: 'failed' },
+        { title: 'Verify live', status: 'pending' },
+      ],
+    },
+  };
+  const classified = classifyToolCall(fullEvent);
+  assert.ok(classified, 'update_steps must be classified');
+  assert.equal(classified.kind, 'plan_steps');
+  assert.deepEqual(deltaItemShapeSchema.parse(classified.item), {
+    type: 'planSteps',
+    steps: [
+      { step: 'Ground in schemas', status: 'completed' },
+      { step: 'Write failing tests', status: 'active' },
+      { step: 'Optional cleanup', status: 'completed' },
+      { step: 'Broken step', status: 'failed' },
+      { step: 'Verify live', status: 'pending' },
+    ],
+  });
+  const presentation = deltaPresentationSchema.parse(classified.presentation);
+  assert.equal(presentation.suppress, true);
+  assert.equal(presentation.icon.glyph, 'ListTodo');
+  assert.equal(presentation.title, 'Write failing tests');
+
+  // Structural inference works when title is absent, and ignores unrelated steps arrays.
+  assert.equal(
+    inferAntigravityToolName({
+      rawInput: { steps: [{ title: 'Step A', status: 'pending' }] },
+    }),
+    'update_steps',
+  );
+  assert.equal(
+    inferAntigravityToolName({
+      rawInput: { steps: [1, 2, 3] },
+    }),
+    null,
+    'non-step arrays must not trigger update_steps inference',
+  );
+  assert.equal(
+    inferAntigravityToolName({
+      rawInput: { steps: [{ title: 'No status field' }] },
+    }),
+    null,
+    'step objects without valid status must not trigger structural update_steps inference',
+  );
+
+  // JSON-encoded steps string and empty initial tool_call still produce valid planSteps shape.
+  const jsonStringEvent = classifyToolCall({
+    toolCallId: 'plan_2',
+    sessionUpdate: 'tool_call',
+    title: 'update_steps',
+    rawInput: {
+      steps: JSON.stringify([{ title: 'Ship v0.2.20', status: 'in_progress' }]),
+    },
+  });
+  assert.deepEqual(jsonStringEvent.item, {
+    type: 'planSteps',
+    steps: [{ step: 'Ship v0.2.20', status: 'active' }],
+  });
+
+  const earlyOpen = antigravityAcpDialect.classifyToolCall({
+    toolCallId: 'plan_3',
+    sessionUpdate: 'tool_call',
+    title: 'update_steps',
+    status: 'in_progress',
+    rawInput: {},
+  });
+  const settledClose = antigravityAcpDialect.classifyToolCall({
+    toolCallId: 'plan_3',
+    sessionUpdate: 'tool_call_update',
+    title: 'update_steps',
+    status: 'completed',
+    rawInput: { steps: [{ title: 'Ship v0.2.20', status: 'done' }] },
+  });
+  assert.deepEqual(deltaItemShapeSchema.parse(earlyOpen.item), {
+    type: 'planSteps',
+    steps: [],
+  });
+  assert.equal(earlyOpen.item.type, settledClose.item.type, 'open and close must keep planSteps shape so BB does not emit a duplicate toolCall');
+  assert.equal(deltaPresentationSchema.parse(earlyOpen.presentation).suppress, true);
+  assert.equal(deltaPresentationSchema.parse(settledClose.presentation).suppress, true);
+});
+
+test('enter_plan_mode and exit_plan_mode render concise schema-valid tool cards', () => {
+  const enter = classifyToolCall({
+    toolCallId: 'plan_enter',
+    sessionUpdate: 'tool_call',
+    title: 'enter_plan_mode',
+    rawInput: { reason: 'Explore architecture before modifying files\nSecond line of context' },
+  });
+  assert.ok(enter);
+  assert.equal(enter.kind, 'tool_use');
+  assert.equal(enter.tool, 'enter_plan_mode');
+  const enterPres = deltaPresentationSchema.parse(enter.presentation);
+  assert.equal(enterPres.icon.glyph, 'Workflow');
+  assert.equal(enterPres.label.completed, 'Entered plan mode');
+  assert.equal(enterPres.title, 'Explore architecture before modifying files');
+  assert.match(enterPres.detail, /Second line of context/);
+
+  const exit = classifyToolCall({
+    toolCallId: 'plan_exit',
+    sessionUpdate: 'tool_call',
+    title: 'exit_plan_mode',
+    rawInput: { plan: '# Rollout Plan\n\n---\n1. Run tests\n2. Deploy' },
+  });
+  assert.ok(exit);
+  assert.equal(exit.kind, 'tool_use');
+  assert.equal(exit.tool, 'exit_plan_mode');
+  const exitPres = deltaPresentationSchema.parse(exit.presentation);
+  assert.equal(exitPres.icon.glyph, 'FileText');
+  assert.equal(exitPres.label.completed, 'Presented plan');
+  assert.equal(exitPres.title, 'Rollout Plan');
+  assert.match(exitPres.detail, /1\. Run tests/);
+  assert.ok(exitPres.detail.length <= 280);
+
+  // Long single-line enter_plan_mode reason keeps full text in detail; short one-line exit_plan_mode omits duplicate detail.
+  const longReason = 'Investigate the entire host-bridge startup lifecycle and verify rollback invariants across reconnects';
+  const enterLong = classifyToolCall({
+    toolCallId: 'plan_enter_long',
+    sessionUpdate: 'tool_call',
+    title: 'enter_plan_mode',
+    rawInput: { reason: longReason },
+  });
+  assert.equal(enterLong.presentation.title.endsWith('...'), true);
+  assert.equal(enterLong.presentation.detail, longReason);
+
+  const exitShort = classifyToolCall({
+    toolCallId: 'plan_exit_short',
+    sessionUpdate: 'tool_call',
+    title: 'exit_plan_mode',
+    rawInput: { plan: 'Ship hotfix' },
+  });
+  assert.equal(exitShort.presentation.title, 'Ship hotfix');
+  assert.equal(exitShort.presentation.detail, undefined);
+
+  // Unrelated tools with reason/plan fields must NOT be inferred as plan mode tools.
+  assert.equal(inferAntigravityToolName({ rawInput: { reason: 'timeout' } }), null);
+  assert.equal(inferAntigravityToolName({ rawInput: { plan: 'pro' } }), null);
 });
