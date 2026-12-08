@@ -570,6 +570,13 @@ for (const authMod of ["auth-state.ts", "auth-reload.ts", "quota-limit.ts"]) {
     fail(`${authMod} violates zero-credential/no-subprocess boundary (matched "${forbidden[0]}")`);
   }
 }
+// Type-safety boundary fitness check (AGENTS.md): keep SDK-typed dialect, coexistence, and
+// transcript tracker modules free of unchecked `as any` casts.
+for (const typedMod of ["dialect.ts", "builtin-provider.ts", "auto-compaction.ts"]) {
+  if (/\bas\s+any\b/.test(stripComments(readUtf8(typedMod)))) {
+    fail(`${typedMod} contains unchecked "as any" cast; use SDK types or boundary validation`);
+  }
+}
 // Browser bundle boundary fitness check: modules reachable from app.tsx must not import
 // Node built-ins or host-only SDK entrypoints, and built dist/app.js must tree-shake server code.
 const appModules = collectRuntimeModules(["app.tsx"]);

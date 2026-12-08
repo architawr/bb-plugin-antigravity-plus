@@ -41,22 +41,28 @@ Requires BB `0.50+`, Node.js `22+`, and Antigravity CLI `1.5.0+` (`1.5.4+` for A
 ## Screenshots
 
 <p align="center">
-  <img src="assets/screenshots/thread-workflow.png" width="520" alt="Antigravity Provider + thread workflow, compaction, and live model picker in BB">
+  <img src="assets/screenshots/thread-workflow.png" width="520" alt="Antigravity Provider + thread workflow with native /compact status, open model and reasoning picker, Approve for me permissions, and context usage ring in BB">
   <br>
-  <sub>Active Antigravity thread with native <code>/compact</code> status, a live model and reasoning picker, and <strong>Approve for me</strong> (Auto) permissions.</sub>
+  <sub>Active Antigravity thread with native <code>/compact</code> status, the live model and reasoning picker, <strong>Approve for me</strong> (Auto) permissions, and context window usage.</sub>
 </p>
 
 <table>
   <tr>
-    <td align="center" width="33%">
+    <td align="center" width="50%">
+      <a href="assets/screenshots/live-checklist.png"><img src="assets/screenshots/live-checklist.png" alt="Live collapsible checklist from update_steps and flat mid-turn updates in BB"></a>
+      <br><sub><strong>Live collapsible checklists (<code>update_steps</code>)</strong></sub>
+    </td>
+    <td align="center" width="50%">
       <a href="assets/screenshots/usage.png"><img src="assets/screenshots/usage.png" alt="Built-in 5-hour and 7-day quota tracking in BB"></a>
       <br><sub><strong>5h and 7d quota tracking</strong></sub>
     </td>
-    <td align="center" width="33%">
+  </tr>
+  <tr>
+    <td align="center" width="50%">
       <a href="assets/screenshots/swarm-board.png"><img src="assets/screenshots/swarm-board.png" alt="Live Swarm board tab and composer pill in BB"></a>
       <br><sub><strong>Live <code>/swarm</code> board and pill</strong></sub>
     </td>
-    <td align="center" width="33%">
+    <td align="center" width="50%">
       <a href="assets/screenshots/settings.png"><img src="assets/screenshots/settings.png" alt="Plain-English Antigravity Provider + settings and built-in coexistence toggle in BB"></a>
       <br><sub><strong>Safety, sandbox, and coexistence settings</strong></sub>
     </td>
@@ -71,14 +77,16 @@ Requires BB `0.50+`, Node.js `22+`, and Antigravity CLI `1.5.0+` (`1.5.4+` for A
 | :--- | :--- | :--- |
 | **Chat, skills, and workspace `.mcp.json`** | ✅ Streaming, host model cache, `.mcp.json`, user/workspace/plugin skills | ✅ Same, plus `.gemini/antigravity-cli/skills` and custom profile paths |
 | **Per-model reasoning** | ✅ `low` through `xhigh` | ✅ Full per-model ladder including `max` where supported |
-| **5h and 7d quota tracking and retries** | ❌ Not shown | ✅ BB Usage dashboard plus automatic quota and transient 5xx retries |
+| **5h and 7d quotas and token usage** | ❌ Not shown | ✅ BB Usage dashboard (5h above 7d) plus per-step input, prompt-cache, and output tokens |
+| **Automatic quota and 5xx retries** | ❌ Turns stop on quota limits or 5xx errors | ✅ Auto-resumes after quota resets and retries transient 5xx outages via Provider Retry |
 | **Auto mode, `/plan`, and `ask_question`** | ❌ Accept edits and Full only | ✅ Native Auto, `/plan` composer action, and `ask_question` cards |
-| **BB `bb-bridge` tools** | ⚠️ Prompts on every `bb-bridge` call in Accept edits | ✅ Auto-approves unambiguous `bb-bridge` tools in every mode (like Claude Code) |
+| **Live checklists and plan cards** | ❌ Raw JSON `update_steps` tool cards | ✅ Native collapsible checklist above the composer and readable plan-mode cards |
 | **Live `/swarm` board** | ❌ Terminal-only `alt+s` hint | ✅ Native **Swarm** panel tab, composer pill, and readable swarm cards |
-| **Instructions across reloads** | ⚠️ Initial `session/new` prompt only | ✅ Direct `session/new` prompt plus fresh refresh on resume, fork, and reload |
 | **Thread forking** | ❌ Unavailable | ✅ Fork at latest message (native `session/fork` on `agy 1.5.23+`, SQLite fallback earlier) |
-| **Manual and auto `/compact`** | ⚠️ Manual `/compact` only (no failure check) | ✅ Verified manual `/compact` plus automatic compaction timeline cards |
 | **Account switching** | ❌ Loaded workers keep old login | ✅ Automatic worker and quota reload on `agy acp --login` without losing history |
+| **BB `bb-bridge` tools** | ⚠️ Prompts on every `bb-bridge` call in Accept edits | ✅ Auto-approves unambiguous `bb-bridge` tools in every mode (like Claude Code) |
+| **Instructions across reloads** | ⚠️ Initial `session/new` prompt only | ✅ Direct `session/new` prompt plus fresh refresh on resume, fork, and reload |
+| **Manual and auto `/compact`** | ⚠️ Manual `/compact` only (no failure check) | ✅ Verified manual `/compact` plus automatic compaction timeline cards |
 | **Command cards and safety** | ⚠️ Generic ACP cards, no sandbox-escape guard | ✅ Plain-English summaries, **Outside of sandbox** badges, sandbox-only approval, `--sandbox` toggle |
 | **Background tasks, subagents, turns** | ⚠️ Silent background tasks, CLI-only subagents, collapsed turns | ✅ Persistent background banners across restarts, optional BB child-thread delegation, flat completed turns, sidebar error icon |
 | **CLI sign-in, install, and updates** | ⚠️ Binary check only; manual install and updates | ✅ Zero-token sign-in check, **Settings -> Updates**, and one-click Install / Update |
@@ -105,7 +113,8 @@ In the terminal CLI, `/swarm` prints a terminal-only `alt+s` hint. Inside BB, An
 ### Fork and compact long threads without losing context
 
 - **Tip forking.** Branch any Antigravity thread at its latest message (`fork: "tip"`), passing through native `session/fork` automatically on `agy 1.5.23+` and falling back to consistent SQLite snapshots (`VACUUM INTO`), UUID rewriting, and `brain/` directory copy on earlier CLI releases.
-- **Manual and automatic compaction.** Wires BB's Compact action and `bb thread compact` to native `/compact` (`agy 1.5.14+`) with failure detection, and surfaces automatic compactions as **Compacted context** cards in the thread timeline.
+- **Manual and automatic compaction plus per-step token/cache accounting.** Wires BB's Compact action and `bb thread compact` to native `/compact` (`agy 1.5.14+`) with failure detection, surfaces automatic compactions as **Compacted context** cards in the thread timeline, and emits BB native `usage` deltas (`inputTokens`, `cacheReadInputTokens`, `outputTokens`) from completed `PLANNER_RESPONSE` steps in `transcript.jsonl`.
+- **Native live checklists and plan cards.** Maps `update_steps` directly into BB's native `planSteps` checklist (suppressing raw JSON checklist noise in the timeline) and formats `enter_plan_mode` and `exit_plan_mode` cards cleanly.
 
 ### See what commands are doing and manage the CLI in BB
 
